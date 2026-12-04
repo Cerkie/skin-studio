@@ -485,8 +485,7 @@ pub fn draw_page(ui: &mut Ui, doc: &mut SkinIniDoc, has_dir: bool) -> bool {
     ch |= opt_color_row(ui, &mut doc.bufs, "hda", "HyperDashAfterImage", &mut doc.hyper_dash_after_image, [255, 0, 0]);
 
     if !doc.mania_raw.is_empty() {
-        th::subsection_header(ui, "Mania (preserved verbatim)");
-        th::note(ui, "Existing [Mania] keycount blocks are preserved untouched when saving skin.ini.");
+        th::tipped(ui, "Existing [Mania] keycount blocks are kept untouched when skin.ini is saved.", |ui| th::subsection_header(ui, "Mania (kept as it is)"));
     }
     if ch {
         doc.dirty = true;

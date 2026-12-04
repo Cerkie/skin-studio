@@ -255,7 +255,14 @@ pub fn draw_panel(ui: &mut Ui, cr: &mut CreatorState, skin_dir: Option<&Path>) -
     let mut action = CreatorAction::None;
 
     let kinds: Vec<String> = ElementKind::ALL.iter().map(|k| k.label()).collect();
-    if let Some(idx) = th::dropdown_row(ui, "cr-kind", "Element template", &cr.doc.kind.label(), &kinds) {
+    let kind_tip = if cr.doc.kind.is_combo_tinted() {
+        "osu! multiplies this element by the combo color. Keep it white or gray; the Combo tint pill on the canvas shows it tinted."
+    } else if cr.doc.kind == ElementKind::SliderBall {
+        "osu! tints the slider ball with the combo color when skin.ini allows it (AllowSliderBallTint)."
+    } else {
+        "The element to make, with its file name and size."
+    };
+    if let Some(idx) = th::tipped(ui, kind_tip, |ui| th::dropdown_row(ui, "cr-kind", "Element template", &cr.doc.kind.label(), &kinds)) {
         cr.select_kind(ElementKind::ALL[idx], skin_dir);
     }
     if let ElementKind::Number(d) = cr.doc.kind {
@@ -279,11 +286,6 @@ pub fn draw_panel(ui: &mut Ui, cr: &mut CreatorState, skin_dir: Option<&Path>) -
             changed = true;
             discrete = true;
         }
-    }
-    if cr.doc.kind.is_combo_tinted() {
-        th::note(ui, "osu! multiplies this element by the combo color. Keep it white or gray; the Combo tint pill on the canvas shows it tinted.");
-    } else if cr.doc.kind == ElementKind::SliderBall {
-        th::note(ui, "osu! tints the slider ball with the combo color when skin.ini allows it (AllowSliderBallTint).");
     }
     if th::text_row(ui, "cr-name", "Filename (without @2x.png)", &mut cr.doc.name).changed() {
         cr.dirty = true;

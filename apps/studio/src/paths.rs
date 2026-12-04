@@ -1,5 +1,5 @@
 //! Where things live on each platform, and the saved choices.
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn env_path(name: &str) -> Option<PathBuf> {
     std::env::var_os(name).map(PathBuf::from)
@@ -246,14 +246,24 @@ pub fn detect_skins(songs: &str) -> Vec<(String, PathBuf)> {
     all
 }
 
-/// `random` / `random:SEED` picks a map from the Songs folder, anything else is a path to an .osu file.
-pub fn resolve_map(spec: &str, songs: Option<&str>, library: &str) -> Result<PathBuf, String> {
+/// The top of the star rating range a random map is picked from; a maximum this high means no upper limit.
+pub const STARS_NO_MAX: f32 = 15.0;
+
+/// The range of star ratings a random map may have, as the library pickers take it (`None`: any map).
+pub fn star_range(min: f32, max: f32) -> Option<(f32, f32)> {
+    let max = if max >= STARS_NO_MAX { f32::INFINITY } else { max };
+    (min > 0.0 || max.is_finite()).then_some((min, max))
+}
+
+/// `random` / `random:SEED` picks a map from the library (with a star rating in `stars`, when given), anything else is a path to an
+/// .osu file.
+pub fn resolve_map(spec: &str, songs: Option<&str>, library: &str, stars: Option<(f32, f32)>) -> Result<PathBuf, String> {
     if let Some(rest) = spec.strip_prefix("random") {
         let seed = rest.trim_start_matches(':').parse().unwrap_or_else(|_| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos() as u64).unwrap_or(1));
         // lazer's own library (read from its Realm database) unless stable was asked for
         if library != "stable" {
             if let Some(dir) = game::realm::lazer_dir() {
-                match game::realm::random_map(&dir, seed) {
+                match game::realm::random_map(&dir, seed, stars) {
                     Ok(p) => return Ok(p),
                     Err(e) if library == "lazer" => return Err(e),
                     Err(_) => {} // automatic: fall back to the stable Songs folder
@@ -264,7 +274,15 @@ pub fn resolve_map(spec: &str, songs: Option<&str>, library: &str) -> Result<Pat
             }
         }
         let songs: PathBuf = songs.map(PathBuf::from).or_else(default_songs).ok_or("No Songs folder found: choose it, or pick a .osu, .osz or .olz file in the Preview section.")?;
-        game::library::random_map(&songs, seed).map(|(p, _)| p).ok_or_else(|| "No suitable map found in that folder.".to_string())
+        match stars {
+            None => game::library::random_map(&songs, seed, None).map(|(p, _)| p),
+            Some(range) => {
+                // the star ratings come from osu!stable's own list of its maps
+                let db = stable_dirs(&songs.to_string_lossy()).into_iter().map(|d| d.join("osu!.db")).find(|p| p.is_file());
+                let db = db.ok_or("Picking random maps by star rating needs osu!stable's osu!.db, which was not found.")?;
+                game::library::random_map(&songs, seed, Some((range, &db))).map(|(p, _)| p)
+            }
+        }
     } else {
         let p = PathBuf::from(spec);
         let is_archive = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("osz") || e.eq_ignore_ascii_case("olz"));
@@ -274,6 +292,16 @@ pub fn resolve_map(spec: &str, songs: Option<&str>, library: &str) -> Result<Pat
             Ok(p)
         }
     }
+}
+
+/// The star rating of a map (no mods), as osu!lazer or osu!stable worked it out, when either library has it.
+pub fn map_stars(osu: &Path, songs: &str) -> Option<f32> {
+    if let Some(s) = game::realm::lazer_dir().and_then(|dir| game::realm::stars_of(&dir, osu)) {
+        return Some(s);
+    }
+    let songs_dir = if songs.is_empty() { default_songs()? } else { PathBuf::from(songs) };
+    let db = stable_dirs(&songs_dir.to_string_lossy()).into_iter().map(|d| d.join("osu!.db")).find(|p| p.is_file())?;
+    game::library::stars_in_osu_db(&db, &songs_dir, osu)
 }
 
 #[derive(Clone, Debug)]
@@ -316,13 +344,25 @@ pub struct Config {
     pub ar_override: f32,
     pub mod_hr: bool,
     pub mod_hd: bool,
+    /// The star ratings a random map (F2) is picked from: `stars_min` up (0 = any), up to `stars_max` (`STARS_NO_MAX` and up = no
+    /// upper limit).
+    pub stars_min: f32,
+    pub stars_max: f32,
+    /// Add the offset worked out from each map's music to the music offset (`preview_window::sync`; on by default).
+    pub auto_offset: bool,
     /// The panel on the left (the settings of the Followpoints tab and the pages of the skin editor): shown or folded away.
     pub panel_open: bool,
     /// The welcome card has been read and closed (it shows on the first start).
     pub welcomed: bool,
-    /// Of a map's beatmap skin, the preview uses its slider body colour (on by default) and its own hitsounds (off by default).
-    pub map_slider_body: bool,
+    /// Of a map's beatmap skin, the preview uses its own colors (combo colors, slider border and slider body; on by default) and its
+    /// own hitsounds (off by default).
+    pub map_colors: bool,
     pub map_hitsounds: bool,
+    /// How loud the music and the hit sounds are, each against the volume (0 to 1), and whether the map's own hit sound volumes
+    /// count (off: every hit sound at full volume).
+    pub music_volume: f32,
+    pub hit_volume: f32,
+    pub map_hit_volumes: bool,
     /// The size of the animation preview in the motion editor (screen pixels per pixel of the animation).
     pub anim_zoom: f32,
     /// How the map browser is sorted (the name of a `maps::Sort`).
@@ -370,10 +410,16 @@ impl Default for Config {
             ar_override: 9.0,
             mod_hr: false,
             mod_hd: false,
+            stars_min: 0.0,
+            stars_max: STARS_NO_MAX,
+            auto_offset: true,
             panel_open: true,
             welcomed: false,
-            map_slider_body: true,
+            map_colors: true,
             map_hitsounds: false,
+            music_volume: 1.0,
+            hit_volume: 1.0,
+            map_hit_volumes: true,
             anim_zoom: 1.0,
             map_sort: "title".into(),
             map_sort_reverse: false,
@@ -442,8 +488,17 @@ impl Config {
         if let Some(b) = v.get("panel_open").and_then(|x| x.as_bool()) {
             c.panel_open = b;
         }
-        if let Some(b) = v.get("map_slider_body").and_then(|x| x.as_bool()) {
-            c.map_slider_body = b;
+        // (the older "map_slider_body" switch was only the slider body; the new one starts on)
+        if let Some(b) = v.get("map_colors").and_then(|x| x.as_bool()) {
+            c.map_colors = b;
+        }
+        for (key, slot) in [("music_volume", &mut c.music_volume), ("hit_volume", &mut c.hit_volume)] {
+            if let Some(x) = v.get(key).and_then(|x| x.as_f64()) {
+                *slot = (x as f32).clamp(0.0, 1.0);
+            }
+        }
+        if let Some(b) = v.get("map_hit_volumes").and_then(|x| x.as_bool()) {
+            c.map_hit_volumes = b;
         }
         if let Some(b) = v.get("map_hitsounds").and_then(|x| x.as_bool()) {
             c.map_hitsounds = b;
@@ -474,6 +529,15 @@ impl Config {
         }
         if let Some(b) = v.get("ar_override_on").and_then(|x| x.as_bool()) {
             c.ar_override_on = b;
+        }
+        if let Some(x) = v.get("stars_min").and_then(|x| x.as_f64()) {
+            c.stars_min = (x as f32).clamp(0.0, STARS_NO_MAX);
+        }
+        if let Some(x) = v.get("stars_max").and_then(|x| x.as_f64()) {
+            c.stars_max = (x as f32).clamp(c.stars_min, STARS_NO_MAX);
+        }
+        if let Some(b) = v.get("auto_offset").and_then(|x| x.as_bool()) {
+            c.auto_offset = b;
         }
         if let Some(x) = v.get("ar_override").and_then(|x| x.as_f64()) {
             c.ar_override = (x as f32).clamp(0.0, 11.0);
@@ -506,7 +570,7 @@ impl Config {
         if let Some(d) = f.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        let v = serde_json::json!({ "settings": self.settings, "skin": self.skin, "sound_skin": self.sound_skin, "map": self.map, "songs": self.songs, "volume": self.volume, "muted": self.muted, "offset_ms": self.offset_ms, "cursor_scale": self.cursor_scale, "show_cursor": self.show_cursor, "hit_lighting": self.hit_lighting, "snake_in": self.snake_in, "snake_out": self.snake_out, "speed": self.speed, "library": self.library, "dock_open": self.dock_open, "dock_height": self.dock_height, "ui_scale": self.ui_scale, "cs_override_on": self.cs_override_on, "cs_override": self.cs_override, "ar_override_on": self.ar_override_on, "ar_override": self.ar_override, "mod_hr": self.mod_hr, "mod_hd": self.mod_hd, "panel_open": self.panel_open, "welcomed": self.welcomed, "map_slider_body": self.map_slider_body, "map_hitsounds": self.map_hitsounds, "anim_zoom": self.anim_zoom, "map_sort": self.map_sort, "map_sort_reverse": self.map_sort_reverse, "export_recent": self.export_recent, "export_clean": self.export_clean, "export_set_fps": self.export_set_fps, "export_open": self.export_open, "osk_recent": self.osk_recent, "osk_import": self.osk_import, "pair_zoom": self.pair_zoom, "save_1x": self.save_1x });
+        let v = serde_json::json!({ "settings": self.settings, "skin": self.skin, "sound_skin": self.sound_skin, "map": self.map, "songs": self.songs, "volume": self.volume, "muted": self.muted, "music_volume": self.music_volume, "hit_volume": self.hit_volume, "map_hit_volumes": self.map_hit_volumes, "offset_ms": self.offset_ms, "auto_offset": self.auto_offset, "cursor_scale": self.cursor_scale, "show_cursor": self.show_cursor, "hit_lighting": self.hit_lighting, "snake_in": self.snake_in, "snake_out": self.snake_out, "speed": self.speed, "library": self.library, "dock_open": self.dock_open, "dock_height": self.dock_height, "ui_scale": self.ui_scale, "cs_override_on": self.cs_override_on, "cs_override": self.cs_override, "ar_override_on": self.ar_override_on, "ar_override": self.ar_override, "mod_hr": self.mod_hr, "mod_hd": self.mod_hd, "stars_min": self.stars_min, "stars_max": self.stars_max, "panel_open": self.panel_open, "welcomed": self.welcomed, "map_colors": self.map_colors, "map_hitsounds": self.map_hitsounds, "anim_zoom": self.anim_zoom, "map_sort": self.map_sort, "map_sort_reverse": self.map_sort_reverse, "export_recent": self.export_recent, "export_clean": self.export_clean, "export_set_fps": self.export_set_fps, "export_open": self.export_open, "osk_recent": self.osk_recent, "osk_import": self.osk_import, "pair_zoom": self.pair_zoom, "save_1x": self.save_1x });
         let _ = std::fs::write(f, serde_json::to_string_pretty(&v).unwrap_or_default());
     }
 }

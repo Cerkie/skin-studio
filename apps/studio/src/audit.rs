@@ -124,7 +124,7 @@ pub fn frame(ctx: &egui::Context, st: &mut Studio, size: Vec2, sv: &SessionView)
 }
 
 pub fn session() -> SessionView {
-    SessionView { loaded: true, clock: 8000.0, start: 0.0, end: 184000.0, playing: true, info: "Some Artist - Some Title [Hard] | skin Argon Pro | 434 objects".into() }
+    SessionView { loaded: true, clock: 8000.0, start: 0.0, end: 184000.0, playing: true, info: "Some Artist - Some Title [Hard] | skin Argon Pro | 434 objects".into(), auto_offset: Some("Adds -12 to -18 ms over 3 timing sections.".into()), link: Some("https://osu.ppy.sh/b/1".into()) }
 }
 
 pub fn sizes() -> Vec<Vec2> {

@@ -10,7 +10,6 @@ fn xorshift(s: &mut u64) -> u64 {
     *s
 }
 
-/// A random osu!standard difficulty with an existing audio file, a few hundred objects and a decent length.
 /// The folders of a Songs folder, listed once and kept until the folder changes (a set added or removed changes its time).
 fn song_dirs(songs: &Path) -> Option<std::sync::Arc<Vec<PathBuf>>> {
     use std::sync::{Arc, Mutex};
@@ -27,27 +26,79 @@ fn song_dirs(songs: &Path) -> Option<std::sync::Arc<Vec<PathBuf>>> {
     Some(dirs)
 }
 
-pub fn random_map(songs: &Path, seed: u64) -> Option<(PathBuf, Beatmap)> {
-    let dirs = song_dirs(songs)?;
-    if dirs.is_empty() {
-        return None;
+/// How a star rating range reads in a message: "between 5.0★ and 12.0★", "of 5.0★ or more", "of up to 12.0★".
+pub fn star_range_text(lo: f32, hi: f32) -> String {
+    match (lo > 0.0, hi.is_finite()) {
+        (true, true) => format!("between {lo:.1}★ and {hi:.1}★"),
+        (true, false) => format!("of {lo:.1}★ or more"),
+        _ => format!("of up to {hi:.1}★"),
     }
+}
+
+/// Every difficulty of an `osu!.db`, read once and kept until the file changes.
+fn osu_db_cached(db: &Path) -> Result<std::sync::Arc<Vec<StableMap>>, String> {
+    use std::sync::{Arc, Mutex};
+    type Cached = (PathBuf, Option<(std::time::SystemTime, u64)>, Arc<Vec<StableMap>>);
+    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+    let stamp = std::fs::metadata(db).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+    if let Some((d, s, maps)) = CACHE.lock().unwrap().as_ref() {
+        if d == db && *s == stamp && stamp.is_some() {
+            return Ok(maps.clone());
+        }
+    }
+    let maps = Arc::new(read_osu_db(db)?);
+    *CACHE.lock().unwrap() = Some((db.to_path_buf(), stamp, maps.clone()));
+    Ok(maps)
+}
+
+/// A random osu!standard difficulty with an existing audio file, a few hundred objects and sliders. With `stars`, one whose star
+/// rating is in that range, as osu!stable worked it out in its `osu!.db` (the path given with the range).
+pub fn random_map(songs: &Path, seed: u64, stars: Option<((f32, f32), &Path)>) -> Result<(PathBuf, Beatmap), String> {
     let mut s = seed | 1;
+    let suitable = |f: &Path| -> Option<Beatmap> {
+        let bm = Beatmap::parse_file(f).ok()?;
+        (bm.mode == 0 && bm.objects.len() >= 150 && bm.objects.iter().any(|o| matches!(o.kind, crate::beatmap::Kind::Slider(_))) && bm.audio_path().is_file()).then_some(bm)
+    };
+    if let Some(((lo, hi), db)) = stars {
+        let maps = osu_db_cached(db)?;
+        let fit: Vec<&StableMap> = maps.iter().filter(|m| m.mode == 0 && m.stars > 0.0 && m.stars >= lo && m.stars <= hi).collect();
+        if fit.is_empty() {
+            return Err(format!("osu!stable has no map {}.", star_range_text(lo, hi)));
+        }
+        for _ in 0..400 {
+            let m = fit[(xorshift(&mut s) % fit.len() as u64) as usize];
+            let f = songs.join(&m.folder).join(&m.file);
+            if let Some(bm) = suitable(&f) {
+                return Ok((f, bm));
+            }
+        }
+        return Err(format!("No playable map {} was found in the Songs folder.", star_range_text(lo, hi)));
+    }
+    let dirs = song_dirs(songs).filter(|d| !d.is_empty()).ok_or("No suitable map found in that folder.")?;
     for _ in 0..400 {
         let d = &dirs[(xorshift(&mut s) % dirs.len() as u64) as usize];
-        let mut files: Vec<PathBuf> = std::fs::read_dir(d).ok()?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("osu"))).collect();
+        let Ok(rd) = std::fs::read_dir(d) else { continue };
+        let mut files: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("osu"))).collect();
         if files.is_empty() {
             continue;
         }
         files.sort();
         let f = &files[(xorshift(&mut s) % files.len() as u64) as usize];
-        let Ok(bm) = Beatmap::parse_file(f) else { continue };
-        let ok = bm.mode == 0 && bm.objects.len() >= 150 && bm.objects.iter().any(|o| matches!(o.kind, crate::beatmap::Kind::Slider(_))) && bm.audio_path().is_file();
-        if ok {
-            return Some((f.clone(), bm));
+        if let Some(bm) = suitable(f) {
+            return Ok((f.clone(), bm));
         }
     }
-    None
+    Err("No suitable map found in that folder.".into())
+}
+
+/// The star rating osu!stable worked out for a difficulty in its Songs folder `songs`, from its `osu!.db` at `db`.
+pub fn stars_in_osu_db(db: &Path, songs: &Path, osu: &Path) -> Option<f32> {
+    let rel = osu.strip_prefix(songs).ok()?;
+    let mut parts = rel.components();
+    let folder = parts.next()?.as_os_str().to_str()?;
+    let file = parts.as_path().to_str()?;
+    let maps = osu_db_cached(db).ok()?;
+    maps.iter().find(|m| m.folder.eq_ignore_ascii_case(folder) && m.file == file).map(|m| m.stars).filter(|s| *s > 0.0)
 }
 
 /// One difficulty as osu!stable lists it in its `osu!.db`.
@@ -203,8 +254,9 @@ pub fn read_osu_db(path: &Path) -> Result<Vec<StableMap>, String> {
                         0x0c => d.f32()? as f64,
                         _ => d.f64()?,
                     };
+                    // (stable keeps a rating it still has to work out again as its negative: it is shown as it is until then)
                     if mode == 0 && mods == 0 {
-                        stars = v as f32;
+                        stars = (v as f32).abs();
                     }
                 }
             }

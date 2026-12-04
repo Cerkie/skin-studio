@@ -467,6 +467,23 @@ pub fn dropdown_row_tagged(ui: &mut Ui, id: &str, caption_text: &str, current: &
     picked
 }
 
+/// `text` drawn with every digit in a cell as wide as the widest digit (tabular figures), so a changing number such as a clock
+/// keeps its width and does not shift what is around it. `anchor` places the whole text, as `Align2` does. Returns its rect.
+pub fn text_tabular(painter: &egui::Painter, pos: Pos2, anchor: Align2, text: &str, font: FontId, color: Color32) -> Rect {
+    let width = |t: String| painter.layout_no_wrap(t, font.clone(), color).size().x;
+    let digit = ('0'..='9').map(|d| width(d.to_string())).fold(0.0f32, f32::max);
+    let cells: Vec<(char, f32)> = text.chars().map(|c| (c, if c.is_ascii_digit() { digit } else { width(c.to_string()) })).collect();
+    let total: f32 = cells.iter().map(|(_, w)| w).sum();
+    let height = painter.layout_no_wrap("0".into(), font.clone(), color).size().y;
+    let rect = anchor.anchor_size(pos, Vec2::new(total, height));
+    let mut x = rect.left();
+    for (c, w) in cells {
+        painter.text(Pos2::new(x + w * 0.5, rect.center().y), Align2::CENTER_CENTER, c, font.clone(), color);
+        x += w;
+    }
+    rect
+}
+
 /// `text` cut with an ellipsis so that it is at most `max_w` points wide in `font`.
 pub fn fit_text(painter: &egui::Painter, text: &str, font: &FontId, max_w: f32) -> String {
     let wide = |t: &str| painter.layout_no_wrap(t.to_string(), font.clone(), CONTENT1).size().x;
@@ -920,6 +937,21 @@ pub fn note(ui: &mut Ui, s: &str) {
         });
     });
     ui.add_space(ROW_GAP);
+}
+
+/// What `add` draws (a settings row or a few), with `tip` shown when the pointer rests anywhere on it: the explanation of a setting
+/// lives there instead of in a note box under it. The rows underneath keep working as they are (the tip area only senses hover).
+pub fn tipped<R>(ui: &mut Ui, tip: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let r = ui.scope(add);
+    let _ = ui.interact(r.response.rect, r.response.id.with("tip"), Sense::hover()).on_hover_text(tip);
+    r.inner
+}
+
+/// A short line of status under a row (what a setting found or holds right now), quieter than a note; long text wraps.
+pub fn status_line(ui: &mut Ui, s: &str) {
+    egui::Frame::NONE.inner_margin(egui::Margin { left: 17, right: 17, top: 0, bottom: 4 }).show(ui, |ui| {
+        ui.add(egui::Label::new(text(s, 13.0, LIGHT3).family(light())).wrap());
+    });
 }
 
 /// One entry of the sidebar: icon-less text with the 4 px selection bar on the left.

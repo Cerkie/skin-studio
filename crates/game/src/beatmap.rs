@@ -111,6 +111,9 @@ pub struct Beatmap {
     pub slider_track: Option<[f32; 3]>,
     pub objects: Vec<HitObject>,
     pub dir: PathBuf,
+    /// The map's difficulty and set on osu.ppy.sh (`BeatmapID`, `BeatmapSetID`; 0 or below when it was never uploaded).
+    pub online_id: i64,
+    pub online_set_id: i64,
 }
 
 fn nums(s: &str) -> Vec<f32> {
@@ -180,6 +183,8 @@ impl Beatmap {
                         "SampleSet" => bm.sample_set = match v { "Soft" => 2, "Drum" => 3, _ => 1 },
                         "Title" => bm.title = v.to_string(),
                         "Version" => bm.version = v.to_string(),
+                        "BeatmapID" => bm.online_id = v.parse().unwrap_or(0),
+                        "BeatmapSetID" => bm.online_set_id = v.parse().unwrap_or(0),
                         "CircleSize" => bm.cs = v.parse().unwrap_or(5.0),
                         "ApproachRate" => bm.ar = v.parse().unwrap_or(5.0),
                         "OverallDifficulty" => bm.od = v.parse().unwrap_or(5.0),

@@ -172,12 +172,13 @@ fn with_framerate(text: &str, fps: &str) -> String {
     out
 }
 
-/// Opens a folder in the file manager, or a file with the program the system opens it with (an .osk: osu!, which imports it).
-pub fn open_path(p: &Path) {
+/// Opens a folder in the file manager, a file with the program the system opens it with (an .osk: osu!, which imports it), or a web
+/// address in the browser.
+pub fn open_path(p: impl AsRef<std::ffi::OsStr>) {
     #[cfg(windows)]
-    let _ = std::process::Command::new("explorer").arg(p).spawn();
+    let _ = std::process::Command::new("explorer").arg(p.as_ref()).spawn();
     #[cfg(not(windows))]
-    let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+    let _ = std::process::Command::new("xdg-open").arg(p.as_ref()).spawn();
 }
 
 const PAD: f32 = 20.0;

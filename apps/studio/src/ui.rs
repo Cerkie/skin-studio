@@ -46,6 +46,10 @@ pub struct SessionView {
     pub end: f32,
     pub playing: bool,
     pub info: String,
+    /// What the automatic offset found (`None` when it is off).
+    pub auto_offset: Option<String>,
+    /// The map's page on osu.ppy.sh, when it was uploaded.
+    pub link: Option<String>,
 }
 
 /// What the interface asks the app to do to the session.
@@ -57,6 +61,7 @@ pub struct UiOut {
     pub seek: Option<f32>,
     pub seek_by: Option<f32>,
     pub volume: Option<f32>,
+    pub mix: Option<preview_window::session::Mix>,
     pub offset: Option<f32>,
     pub cursor: Option<f32>,
     pub cursor_visible: Option<bool>,
@@ -294,7 +299,7 @@ pub fn draw(root: &mut Ui, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
                     Tab::Animation => tab_animation(ui, st),
                     Tab::Timing => tab_timing(ui, st),
                     Tab::Look => tab_look(ui, st),
-                    Tab::Preview => tab_preview(ui, st, out),
+                    Tab::Preview => tab_preview(ui, st, sv, out),
                 }
                 ui.add_space(40.0);
             });
@@ -343,7 +348,8 @@ pub fn draw(root: &mut Ui, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
         }
         let toast_clicked = toast(ui, st, rect);
         let banner_clicked = element_preview_banner(ui, st, rect);
-        if clicked && !guiding && !mods_clicked && !toast_clicked && !banner_clicked && sv.loaded && !popup_was_open && !egui::Popup::is_any_open(ui.ctx()) {
+        let link_clicked = sv.loaded && map_info(ui, rect, sv, mods_w);
+        if clicked && !guiding && !mods_clicked && !toast_clicked && !banner_clicked && !link_clicked && sv.loaded && !popup_was_open && !egui::Popup::is_any_open(ui.ctx()) {
             out.toggle_play = true;
         }
         if st.loading {
@@ -351,22 +357,51 @@ pub fn draw(root: &mut Ui, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
         } else if !st.session_error.is_empty() {
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, &st.session_error, FontId::new(18.0, th::light()), CONTENT2);
         }
-        if sv.loaded && !sv.info.is_empty() {
-            let max_w = (rect.width() - mods_w - 44.0).max(80.0);
-            let mut lines = sv.info.lines();
-            if let Some(title) = lines.next() {
-                let tf = FontId::new(13.5, th::semibold());
-                let shown = th::fit_text(ui.painter(), title, &tf, max_w);
-                ui.painter().text(Pos2::new(rect.left() + 16.0, rect.top() + 11.0), Align2::LEFT_TOP, shown, tf, Color32::from_white_alpha(190));
-            }
-            if let Some(meta) = lines.next() {
-                let mf = FontId::new(12.0, th::light());
-                let shown = th::fit_text(ui.painter(), meta, &mf, max_w);
-                ui.painter().text(Pos2::new(rect.left() + 16.0, rect.top() + 29.0), Align2::LEFT_TOP, shown, mf, Color32::from_white_alpha(130));
-            }
-        }
     });
     crate::tour::draw(root, st);
+}
+
+/// The map's title and details at the top left of the view, with a button after the title that opens its page on osu.ppy.sh.
+/// True when the button was used.
+fn map_info(ui: &mut Ui, rect: Rect, sv: &SessionView, mods_w: f32) -> bool {
+    if sv.info.is_empty() {
+        return false;
+    }
+    let link_w = if sv.link.is_some() { 26.0 } else { 0.0 };
+    let max_w = (rect.width() - mods_w - 44.0 - link_w).max(80.0);
+    let mut lines = sv.info.lines();
+    let mut used = false;
+    if let Some(title) = lines.next() {
+        let tf = FontId::new(13.5, th::semibold());
+        let shown = th::fit_text(ui.painter(), title, &tf, max_w);
+        let tr = ui.painter().text(Pos2::new(rect.left() + 16.0, rect.top() + 11.0), Align2::LEFT_TOP, shown, tf, Color32::from_white_alpha(190));
+        if let Some(url) = &sv.link {
+            let b = Rect::from_center_size(Pos2::new(tr.right() + 14.0, tr.center().y), Vec2::new(22.0, 20.0));
+            let resp = ui.interact(b, ui.scope_id().with("map-link"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Open the map's page on osu.ppy.sh");
+            let hov = th::ease(ui, resp.id.with("h"), resp.hovered());
+            if hov > 0.0 {
+                ui.painter().rect_filled(b, CornerRadius::same(4), Color32::from_white_alpha((24.0 * hov) as u8));
+            }
+            // an "open outside" mark: a box with an arrow leaving it at the top right
+            let col = th::lerp_c(Color32::from_white_alpha(130), Color32::from_white_alpha(230), hov);
+            let s = Stroke::new(1.4, col);
+            let c = b.center();
+            let p = |x: f32, y: f32| c + Vec2::new(x, y);
+            ui.painter().add(egui::Shape::line(vec![p(0.5, -4.5), p(-4.5, -4.5), p(-4.5, 4.5), p(4.5, 4.5), p(4.5, -0.5)], s));
+            ui.painter().line_segment([p(-0.5, 0.5), p(5.0, -5.0)], s);
+            ui.painter().add(egui::Shape::line(vec![p(1.5, -5.0), p(5.0, -5.0), p(5.0, -1.5)], s));
+            if resp.clicked() {
+                crate::export::open_path(url);
+                used = true;
+            }
+        }
+    }
+    if let Some(meta) = lines.next() {
+        let mf = FontId::new(12.0, th::light());
+        let shown = th::fit_text(ui.painter(), meta, &mf, max_w + link_w);
+        ui.painter().text(Pos2::new(rect.left() + 16.0, rect.top() + 29.0), Align2::LEFT_TOP, shown, mf, Color32::from_white_alpha(130));
+    }
+    used
 }
 
 /// "Map" at the top right of the gameplay preview: what plays (a random map or a chosen one, from which library), the HR/HD mods and
@@ -424,20 +459,47 @@ fn gameplay_mods_chip(ui: &mut Ui, view: Rect, st: &mut Studio, out: &mut UiOut)
             }
         }
         ui.add_space(6.0);
+        // the star ratings a random map is picked from (saved once the slider is let go)
+        let stars_dirty = ui.scope_id().with("stars-cfg-dirty");
+        let top = crate::paths::STARS_NO_MAX;
+        let mut lo = st.cfg.stars_min;
+        let lo_txt = if lo <= 0.0 { "Any".to_string() } else { format!("{lo:.1}★") };
+        if th::value_slider_def(ui, "stars_min", "Random maps from (stars)", &lo_txt, &mut lo, (0.0, top), (0.0, top), 0.1, 1.0, Some(0.0)) {
+            st.cfg.stars_min = (lo * 10.0).round() / 10.0;
+            st.cfg.stars_max = st.cfg.stars_max.max(st.cfg.stars_min);
+            ui.memory_mut(|m| m.data.insert_temp(stars_dirty, true));
+        }
+        let mut hi = st.cfg.stars_max;
+        let hi_txt = if hi >= top { "No limit".to_string() } else { format!("{hi:.1}★") };
+        if th::value_slider_def(ui, "stars_max", "Random maps up to (stars)", &hi_txt, &mut hi, (0.0, top), (0.0, top), 0.1, 1.0, Some(top)) {
+            st.cfg.stars_max = (hi * 10.0).round() / 10.0;
+            st.cfg.stars_min = st.cfg.stars_min.min(st.cfg.stars_max);
+            ui.memory_mut(|m| m.data.insert_temp(stars_dirty, true));
+        }
+        if !ui.input(|i| i.pointer.any_down()) && ui.memory(|m| m.data.get_temp::<bool>(stars_dirty)).unwrap_or(false) {
+            ui.memory_mut(|m| m.data.remove::<bool>(stars_dirty));
+            st.cfg.save();
+        }
         if th::button_wide(ui, "Choose the Songs folder...", Kind::Dark, true).on_hover_text(if st.cfg.songs.is_empty() { "No Songs folder found yet".to_string() } else { st.cfg.songs.clone() }).clicked() {
             st.pick(PickKind::Songs);
             ui.close();
         }
-        // a map's own skin is never drawn; its combo colours and slider border always are, these two are a choice
-        let (mut body, mut sounds) = (st.cfg.map_slider_body, st.cfg.map_hitsounds);
-        let c1 = th::switch_row(ui, "map_slider_body", "Map's slider body color", &mut body);
-        let c2 = th::switch_row(ui, "map_hitsounds", "Map's own hitsounds", &mut sounds);
+        // a map's own skin pictures are never drawn; its colors (combo colors, slider border and body) and its hitsounds are a choice
+        let (mut colors, mut sounds) = (st.cfg.map_colors, st.cfg.map_hitsounds);
+        let c1 = th::tipped(ui, "Its combo colors, slider border and slider body. Off: the skin's own.", |ui| th::switch_row(ui, "map_colors", "Map's own colors", &mut colors));
+        let c2 = th::tipped(ui, "The hitsound files in the map's folder. Off: the skin's.", |ui| th::switch_row(ui, "map_hitsounds", "Map's own hitsounds", &mut sounds));
         if c1 || c2 {
-            st.cfg.map_slider_body = body;
+            st.cfg.map_colors = colors;
             st.cfg.map_hitsounds = sounds;
             st.cfg.save();
             st.load_session = true;
             st.reroll_map = false;
+        }
+        let mut vols = st.cfg.map_hit_volumes;
+        if th::tipped(ui, "The volumes the map sets for its hitsounds, part by part. Off: every hitsound at full volume.", |ui| th::switch_row(ui, "map_hit_volumes", "Map's own hitsound volumes", &mut vols)) {
+            st.cfg.map_hit_volumes = vols;
+            st.cfg.save();
+            out.mix = Some(st.mix());
         }
         let mut cursor = st.cfg.show_cursor;
         if th::switch_row(ui, "show_cursor", "Show the cursor", &mut cursor) {
@@ -744,8 +806,28 @@ fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView, out: &mut 
     if loaded && bresp.clicked() {
         out.toggle_play = true;
     }
+    // a new random map, next to play (the die; F2 does the same)
+    let nm = Rect::from_min_size(Pos2::new(btn.right() + bgap, btn.top()), Vec2::new(bw, bh));
+    let mut nresp = ui.interact(nm, ui.scope_id().with("newmap"), Sense::click());
+    if loaded {
+        nresp = nresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Play a different random map (F2)");
+    }
+    let nhov = th::ease(ui, nresp.id.with("h"), nresp.hovered() && loaded);
+    ui.painter().rect_filled(nm, CornerRadius::same(5), if !loaded { BACKGROUND4 } else { th::lerp_c(DARK2, DARK3, nhov) });
+    {
+        let c = nm.center();
+        let die_fg = if loaded { CONTENT1 } else { BACKGROUND1 };
+        let sq = Rect::from_center_size(c, Vec2::new(16.0, 16.0));
+        ui.painter().rect_stroke(sq, CornerRadius::same(3), Stroke::new(1.8, die_fg), egui::StrokeKind::Middle);
+        for (dx, dy) in [(-4.0, -4.0), (4.0, 4.0), (0.0, 0.0), (4.0, -4.0), (-4.0, 4.0)] {
+            ui.painter().circle_filled(c + Vec2::new(dx, dy), 1.6, die_fg);
+        }
+    }
+    if loaded && nresp.clicked() {
+        st.new_map();
+    }
     // playback speed: a chip that opens a slider
-    let sp = Rect::from_min_size(Pos2::new(btn.right() + bgap, btn.top()), Vec2::new(bw, bh));
+    let sp = Rect::from_min_size(Pos2::new(nm.right() + bgap, btn.top()), Vec2::new(bw, bh));
     let mut spresp = ui.interact(sp, ui.scope_id().with("speed"), Sense::click());
     if loaded {
         spresp = spresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Playback speed");
@@ -791,7 +873,8 @@ fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView, out: &mut 
         return;
     }
     let time = format!("{} / {}", fmt_time(sv.clock - sv.start), fmt_time(sv.end - sv.start));
-    ui.painter().text(Pos2::new(r.right() - 14.0, r.center().y), Align2::RIGHT_CENTER, time, FontId::new(14.0, FontFamily::Proportional), CONTENT2);
+    // (tabular digits: the clock keeps its width as it counts, so it does not jump)
+    th::text_tabular(ui.painter(), Pos2::new(r.right() - 14.0, r.center().y), Align2::RIGHT_CENTER, &time, FontId::new(14.0, FontFamily::Proportional), CONTENT2);
     if right_room < 320.0 {
         return;
     }
@@ -1338,7 +1421,7 @@ const SEARCHABLE: &[(Tab, &str)] = &[
     (Tab::Timing, "Frame rate fps"), (Tab::Timing, "Speed"), (Tab::Timing, "Total duration"), (Tab::Timing, "Time shift"), (Tab::Timing, "Make the time shift the base"), (Tab::Timing, "Fit the speed to the window"), (Tab::Timing, "Appear after"), (Tab::Timing, "Disappear at"), (Tab::Timing, "Appear / disappear window"), (Tab::Timing, "Blank at the end"),
     (Tab::Timing, "Fade in"), (Tab::Timing, "Fade out"), (Tab::Timing, "Copies in a row"), (Tab::Timing, "Play forward and back"), (Tab::Timing, "Play once"),
     (Tab::Look, "Color keys tint"), (Tab::Look, "Add a color"), (Tab::Look, "Outline"), (Tab::Look, "Outline color"), (Tab::Look, "Drop shadow"), (Tab::Look, "Shadow blur"), (Tab::Look, "Debanding"), (Tab::Look, "Smooth a banded source image"),
-    (Tab::Preview, "Skin"), (Tab::Preview, "Hit sounds"), (Tab::Preview, "Snaking sliders in out"), (Tab::Preview, "Hit lighting"), (Tab::Preview, "Cursor size"), (Tab::Preview, "Sound"), (Tab::Preview, "Volume"), (Tab::Preview, "Music offset"), (Tab::Preview, "Interface size scale"),
+    (Tab::Preview, "Skin"), (Tab::Preview, "Hit sounds"), (Tab::Preview, "Snaking sliders in out"), (Tab::Preview, "Hit lighting"), (Tab::Preview, "Cursor size"), (Tab::Preview, "Sound"), (Tab::Preview, "Volume"), (Tab::Preview, "Music volume"), (Tab::Preview, "Hit sound volume"), (Tab::Preview, "Music offset"), (Tab::Preview, "Automatic offset per map"), (Tab::Preview, "Interface size scale"),
 ];
 
 fn search_results(ui: &mut Ui, st: &mut Studio) {
@@ -1373,11 +1456,8 @@ fn search_results(ui: &mut Ui, st: &mut Studio) {
 }
 
 fn tab_animation(ui: &mut Ui, st: &mut Studio) {
-    if !st.cfg.welcomed {
-        th::note(ui, "Pick a ready-made animation to start from. Each one brings its own timing, and everything after it is yours to change.");
-    }
     let list = presets::effect_names();
-    if let Some(i) = th::dropdown_row(ui, "effect", "Start from an effect", "Choose an effect...", &list) {
+    if let Some(i) = th::tipped(ui, "A ready-made animation to start from. It brings its own timing; everything after it is yours to change.", |ui| th::dropdown_row(ui, "effect", "Start from an effect", "Choose an effect...", &list)) {
         st.apply_effect(&list[i].clone());
     }
     th::subsection_header(ui, "Source");
@@ -1388,7 +1468,7 @@ fn tab_animation(ui: &mut Ui, st: &mut Studio) {
     }
     if cur == "Custom image..." {
         let img = st.settings["image"].as_str().unwrap_or("").to_string();
-        th::note(ui, if img.is_empty() { "No image chosen yet." } else { &img });
+        th::status_line(ui, if img.is_empty() { "No image chosen yet." } else { &img });
         if th::button_wide(ui, "Choose image...", Kind::Purple, true).clicked() {
             st.pick(PickKind::CustomImage);
         }
@@ -1400,9 +1480,12 @@ fn tab_animation(ui: &mut Ui, st: &mut Studio) {
     }
     if st.is_seamless() {
         th::subsection_header(ui, "Seamless line");
-        th::note(ui, "The live view uses the CS and AR of the map being played, so the line always joins up; these values are what gets exported.");
-        num(ui, st, "sl_cs", "Circle size (CS)");
-        num(ui, st, "sl_ar", "Approach rate (AR)");
+        // (the live view uses the playing map's CS and AR so the line always joins up; these are what gets exported)
+        let export_tip = "Used for the exported images. The live view uses the playing map's, so the line always joins up there.";
+        th::tipped(ui, export_tip, |ui| {
+            num(ui, st, "sl_cs", "Circle size (CS)");
+            num(ui, st, "sl_ar", "Approach rate (AR)");
+        });
         slider_field(ui, st, "sl_soft", "Soften", 0.0, 150.0, (0.0, 1000.0), 1.0, 1.0, |v| format!("{:.0} ms", v));
         slider_field(ui, st, "sl_tight", "Tightness", 0.0, 1.0, (0.0, 1.0), 0.01, 100.0, |v| format!("{:.0}%", v * 100.0));
         slider_field(ui, st, "sl_thick", "Thickness", 1.0, 20.0, (0.5, 100.0), 0.5, 1.0, |v| format!("{v:.1} px"));
@@ -1599,9 +1682,8 @@ fn tab_finish(ui: &mut Ui, st: &mut Studio) {
         slider_field(ui, st, "outline_opacity", "Opacity", 0.0, 1.0, (0.0, 1.0), 0.01, 100.0, |v| format!("{:.0}%", v * 100.0));
     }
     th::subsection_header(ui, "Drop shadow");
-    toggle(ui, st, "shadow_on", "Drop shadow");
+    th::tipped(ui, "Cast by the source image alone, so it does not change with the outline.", |ui| toggle(ui, st, "shadow_on", "Drop shadow"));
     if st.settings["shadow_on"].as_bool().unwrap_or(false) {
-        th::note(ui, "The shadow is cast by the source image alone, so it does not change when the outline does.");
         slider_field(ui, st, "shadow_dx", "Offset X", -20.0, 20.0, (-200.0, 200.0), 1.0, 1.0, |v| format!("{v:+.0} px"));
         slider_field(ui, st, "shadow_dy", "Offset Y", -20.0, 20.0, (-200.0, 200.0), 1.0, 1.0, |v| format!("{v:+.0} px"));
         slider_field(ui, st, "shadow_blur", "Blur", 0.0, 20.0, (0.0, 100.0), 0.5, 1.0, |v| format!("{v:.1} px"));
@@ -1609,14 +1691,13 @@ fn tab_finish(ui: &mut Ui, st: &mut Studio) {
         slider_field(ui, st, "shadow_opacity", "Opacity", 0.0, 1.0, (0.0, 1.0), 0.01, 100.0, |v| format!("{:.0}%", v * 100.0));
     }
     th::subsection_header(ui, "Debanding");
-    toggle(ui, st, "deband_on", "Smooth a banded source image");
-    th::note(ui, "Rebuilds the gradients of a custom image that was saved in 8 bits. The animation itself is always made without banding.");
+    th::tipped(ui, "Rebuilds the gradients of a custom image that was saved in 8 bits. The animation itself is always made without banding.", |ui| toggle(ui, st, "deband_on", "Smooth a banded source image"));
 }
 
 /// How the gameplay preview looks and sounds: the skin and the hit sounds, the gameplay effects, the sound, and (for the whole
 /// window) the interface size. What plays (the map, the mods, CS and AR) is in the Map menu over the view, and the playback speed in
 /// the transport bar.
-fn tab_preview(ui: &mut Ui, st: &mut Studio, out: &mut UiOut) {
+fn tab_preview(ui: &mut Ui, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
     th::subsection_header(ui, "Skin");
     let names: Vec<String> = std::iter::once("Argon Pro".to_string()).chain(st.skins.iter().map(|(l, _)| l.clone())).collect();
     let cur = st.skin_label();
@@ -1632,7 +1713,7 @@ fn tab_preview(ui: &mut Ui, st: &mut Studio, out: &mut UiOut) {
         st.pick(PickKind::SkinFolder);
     }
     th::subsection_header(ui, "Hit sounds");
-    th::note(ui, &format!("Hit sounds come from: {}", if st.cfg.sound_skin.is_empty() { "the skin itself (Argon Pro has none of its own)".to_string() } else { crate::studio::label(&st.cfg.sound_skin) }));
+    th::status_line(ui, &format!("From {}", if st.cfg.sound_skin.is_empty() { "the skin itself (Argon Pro has none of its own)".to_string() } else { crate::studio::label(&st.cfg.sound_skin) }));
     if th::button_wide(ui, "Choose a skin for hit sounds (.osk)...", Kind::Dark, true).clicked() {
         st.pick(PickKind::SoundSkin);
     }
@@ -1661,35 +1742,57 @@ fn tab_preview(ui: &mut Ui, st: &mut Studio, out: &mut UiOut) {
         st.cfg.save();
         out.cursor = Some(st.cfg.cursor_scale);
     }
-    th::subsection_header(ui, "Sound");
+    th::tipped(ui, "Keys: Space pauses (so does a click on the view), Left and Right seek 5 seconds, Up and Down change the volume, F2 plays a random map.", |ui| th::subsection_header(ui, "Sound"));
     let mut on = !st.cfg.muted;
-    if th::switch_row(ui, "sound", "Sound (off until you turn it on)", &mut on) {
+    if th::tipped(ui, "Off until you turn it on.", |ui| th::switch_row(ui, "sound", "Sound", &mut on)) {
         st.cfg.muted = !on;
         st.cfg.save();
         out.volume = Some(st.effective_volume());
     }
     let mut v = st.cfg.volume;
-    if th::value_slider_def(ui, "volume", "Volume", &format!("{:.0}%", st.cfg.volume * 100.0), &mut v, (0.0, 1.0), (0.0, 1.0), 0.01, 100.0, Some(0.10)) {
+    if th::tipped(ui, "Up and Down change it from anywhere.", |ui| th::value_slider_def(ui, "volume", "Volume", &format!("{:.0}%", st.cfg.volume * 100.0), &mut v, (0.0, 1.0), (0.0, 1.0), 0.01, 100.0, Some(0.10))) {
         st.cfg.volume = v;
         st.cfg.muted = v <= 0.0;
         st.cfg.save();
         out.volume = Some(st.effective_volume());
     }
+    // the music and the hit sounds against each other, both under the volume
+    let (mut mv, mut hv) = (st.cfg.music_volume, st.cfg.hit_volume);
+    let m1 = th::value_slider_def(ui, "music_volume", "Music volume", &format!("{:.0}%", mv * 100.0), &mut mv, (0.0, 1.0), (0.0, 1.0), 0.01, 100.0, Some(1.0));
+    let m2 = th::value_slider_def(ui, "hit_volume", "Hit sound volume", &format!("{:.0}%", hv * 100.0), &mut hv, (0.0, 1.0), (0.0, 1.0), 0.01, 100.0, Some(1.0));
+    if m1 || m2 {
+        st.cfg.music_volume = mv;
+        st.cfg.hit_volume = hv;
+        st.cfg.save();
+        out.mix = Some(st.mix());
+    }
     // the music offset, in whole milliseconds: Shift while dragging is ten times slower, the arrow keys over it move 1 ms, a click on the number types one
     let mut off = st.cfg.offset_ms.round();
-    if th::value_slider_def(ui, "offset_ms", "Music offset (+ plays the song later)", &format!("{:+.0} ms", off), &mut off, (-75.0, 75.0), (-1000.0, 1000.0), 1.0, 1.0, Some(0.0)) {
+    let off_text = if off == 0.0 { "0 ms".to_string() } else { format!("{off:+.0} ms") };
+    if th::tipped(ui, "Moves the song against the map (+ plays it later). Hit sounds stay on the objects.", |ui| th::value_slider_def(ui, "offset_ms", "Music offset", &off_text, &mut off, (-75.0, 75.0), (-1000.0, 1000.0), 1.0, 1.0, Some(0.0))) {
         st.cfg.offset_ms = off;
         st.cfg.save();
         out.offset = Some(off);
     }
-    th::note(ui, "The music offset moves the song against the map; hit sounds stay on the objects. Keys: Space pauses (so does a click on the view), Left and Right seek 5 seconds, Up and Down change the volume, F2 plays a random map.");
+    // the offset of each map worked out from its music, on top of the music offset (the map is loaded again so it starts listening)
+    let mut auto = st.cfg.auto_offset;
+    let auto_tip = "Experimental. Lines each map's objects up with the beats of its song, for each timing section, so the music offset only has to make up for your audio device.";
+    if th::tipped(ui, auto_tip, |ui| th::switch_row(ui, "auto_offset", "Automatic offset per map", &mut auto)) {
+        st.cfg.auto_offset = auto;
+        st.cfg.save();
+        st.load_session = true;
+        st.reroll_map = false;
+    }
+    if st.cfg.auto_offset {
+        th::status_line(ui, sv.auto_offset.as_deref().unwrap_or("Starts with the next map that loads."));
+    }
     th::subsection_header(ui, "Interface");
     // a slider from 50% to 200% in steps of 10%; the size changes when it is let go (the slider is part of the interface, so it
     // would move under the pointer while it is dragged)
     let shown = st.ui_pending.unwrap_or(st.ui_now);
     let mut v = shown.clamp(0.5, 2.0);
     let text = format!("{}%", (shown * 100.0).round() as i32);
-    if th::value_slider_def(ui, "ui_scale", "Interface size", &text, &mut v, (0.5, 2.0), (0.5, 2.0), 0.1, 100.0, Some(1.0)) {
+    if th::tipped(ui, "A smaller interface leaves more room for the gameplay preview. Ctrl + and Ctrl - change it from anywhere; Ctrl 0 goes back to 100%.", |ui| th::value_slider_def(ui, "ui_scale", "Interface size", &text, &mut v, (0.5, 2.0), (0.5, 2.0), 0.1, 100.0, Some(1.0))) {
         st.ui_pending = Some(v);
     }
     if st.ui_pending.is_some() && !ui.input(|i| i.pointer.any_down()) {
@@ -1702,7 +1805,6 @@ fn tab_preview(ui: &mut Ui, st: &mut Studio, out: &mut UiOut) {
         st.cfg.ui_scale = 1.0;
         st.cfg.save();
     }
-    th::note(ui, "A smaller interface leaves more room for the gameplay preview. Ctrl + and Ctrl - change it from anywhere, Ctrl 0 goes back to 100%.");
 }
 
 /// A row that folds the settings under it away (folded at first); returns whether it is open.
@@ -1802,8 +1904,7 @@ fn export_buttons(ui: &mut Ui, st: &mut Studio) {
 }
 
 fn tab_history(ui: &mut Ui, st: &mut Studio) {
-    th::note(ui, "Every save and export is remembered, so the settings behind a set of images are never lost.");
-    if th::button_wide(ui, "Save the current settings to history", Kind::Purple, true).clicked() {
+    if th::button_wide(ui, "Save the current settings to history", Kind::Purple, true).on_hover_text("Every save and export is remembered too, so the settings behind a set of images are never lost.").clicked() {
         st.add_history();
     }
     let items = st.history.clone();
@@ -1856,9 +1957,8 @@ fn tab_history(ui: &mut Ui, st: &mut Studio) {
 }
 
 fn tab_import(ui: &mut Ui, st: &mut Studio) {
-    th::note(ui, "Point this at a folder of followpoint-N.png files (from any skin) and the settings that most likely made them are worked out.");
-    th::note(ui, &if st.import.folder.is_empty() { "No folder chosen yet.".to_string() } else { st.import.folder.clone() });
-    if th::button_wide(ui, "Choose the folder...", Kind::Purple, true).clicked() {
+    th::status_line(ui, if st.import.folder.is_empty() { "No folder chosen yet." } else { &st.import.folder });
+    if th::button_wide(ui, "Choose the folder...", Kind::Purple, true).on_hover_text("A folder of followpoint-N.png files from any skin: the settings that most likely made them are worked out.").clicked() {
         st.pick(PickKind::ImportDir);
     }
     let mut fps = std::mem::take(&mut st.import.fps);

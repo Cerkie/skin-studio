@@ -64,6 +64,28 @@ impl<S: rodio::Source<Item = f32>> rodio::Source for CountSrc<S> {
 const FADE_IN: f32 = 0.45;
 const FADE_OUT: f32 = 0.3;
 
+/// How loud the music and the hit sounds are, each against the volume (0 to 1), and whether the map's own hit sound volumes (from
+/// its timing points and objects) are followed or every hit sound plays at full volume.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mix {
+    pub music: f32,
+    pub hits: f32,
+    pub map_volumes: bool,
+}
+
+impl Default for Mix {
+    fn default() -> Mix {
+        Mix { music: 1.0, hits: 1.0, map_volumes: true }
+    }
+}
+
+impl Mix {
+    /// The level of a hit sound the map asks for at `v` (0 to 1).
+    fn of(&self, v: f32) -> f32 {
+        if self.map_volumes { v.clamp(0.05, 1.0) } else { 1.0 }
+    }
+}
+
 struct Audio {
     /// The player's speed. A seek is requested in output time (the player multiplies it by the speed), the song position is not.
     speed: f32,
@@ -83,6 +105,7 @@ struct Audio {
     player: rodio::Player,
     samples: std::collections::HashMap<String, Sample>,
     volume: f32,
+    mix: Mix,
     events: Vec<game::hitsound::HitEvent>,
     next_event: usize,
     loops: Vec<game::hitsound::LoopEvent>,
@@ -127,7 +150,7 @@ impl Audio {
             for layer in game::hitsound::sample_names(&e) {
                 if let Some(s) = self.sample(&layer) {
                     let src = rodio::buffer::SamplesBuffer::new(s.channels, s.rate, s.data.clone());
-                    self.sink.mixer().add(src.amplify(0.8 * self.volume * self.gain * e.volume.clamp(0.05, 1.0)));
+                    self.sink.mixer().add(src.amplify(0.8 * self.volume * self.mix.hits * self.gain * self.mix.of(e.volume)));
                 }
             }
         }
@@ -168,7 +191,7 @@ impl Audio {
                 None => 1.0,
             };
             for p in players {
-                p.set_volume(0.8 * self.volume * self.gain * l.volume.clamp(0.05, 1.0));
+                p.set_volume(0.8 * self.volume * self.mix.hits * self.gain * self.mix.of(l.volume));
                 p.set_speed(speed);
                 if playing {
                     p.play();
@@ -181,7 +204,7 @@ impl Audio {
 
     fn set_volume(&mut self, v: f32) {
         self.volume = v.clamp(0.0, 1.0);
-        self.player.set_volume(self.volume * self.gain);
+        self.player.set_volume(self.volume * self.mix.music * self.gain);
     }
 
     /// Ease in over FADE_IN after the start and out over FADE_OUT once a fade-out began (both ease in and out).
@@ -196,7 +219,7 @@ impl Audio {
         }
         if (g - self.gain).abs() > 1e-4 {
             self.gain = g;
-            self.player.set_volume(self.volume * g);
+            self.player.set_volume(self.volume * self.mix.music * g);
         }
     }
 
@@ -245,7 +268,8 @@ pub fn load_samples(map_dir: Option<&std::path::Path>, skins: &[&Skin], events: 
     out
 }
 
-fn open_audio(map: &Beatmap, samples: std::collections::HashMap<String, Sample>, events: Vec<game::hitsound::HitEvent>, loops: Vec<game::hitsound::LoopEvent>, start_ms: f32, volume: f32) -> Option<Audio> {
+#[allow(clippy::too_many_arguments)]
+fn open_audio(map: &Beatmap, samples: std::collections::HashMap<String, Sample>, events: Vec<game::hitsound::HitEvent>, loops: Vec<game::hitsound::LoopEvent>, start_ms: f32, volume: f32, mix: Mix) -> Option<Audio> {
     let path = map.audio_path();
     let sink = match rodio::DeviceSinkBuilder::open_default_sink() {
         Ok(s) => s,
@@ -268,7 +292,7 @@ fn open_audio(map: &Beatmap, samples: std::collections::HashMap<String, Sample>,
             eprintln!("audio: seek failed ({e:?})");
         }
     }
-    let mut a = Audio { path: path.clone(), speed: 1.0, born: std::time::Instant::now(), fade_out: None, gain: 0.0, ignore_until: std::time::Instant::now(), count, per_sec, sink, player, samples, volume, events, next_event: 0, loops, active: None };
+    let mut a = Audio { path: path.clone(), speed: 1.0, born: std::time::Instant::now(), fade_out: None, gain: 0.0, ignore_until: std::time::Instant::now(), count, per_sec, sink, player, samples, volume, mix, events, next_event: 0, loops, active: None };
     a.set_volume(volume);
     a.seek_events(start_ms);
     // held until the session is shown (`Session::start`)
@@ -336,9 +360,15 @@ pub struct SessionConfig {
     pub hidden: bool,
     /// Carry on from this map time (and play or pause state) instead of the start, as after a skin change.
     pub resume: Option<(f32, bool)>,
-    /// Of the map's own beatmap skin: its slider body colour (SliderTrackOverride), and the hitsounds in its folder.
-    pub map_slider_body: bool,
+    /// Of the map's own beatmap skin: its colors (combo colors, SliderBorder, SliderTrackOverride), and the hitsounds in its folder.
+    pub map_colors: bool,
     pub map_hitsounds: bool,
+    /// Experimental: work out from the music how far the map's timing is off, and add that to `offset_ms` (see `sync`).
+    pub auto_offset: bool,
+    /// The map's star rating (no mods), when the library knows it; shown in the info line.
+    pub stars: Option<f32>,
+    /// How loud the music and the hit sounds are against the volume, and whether the map's hit sound volumes are followed.
+    pub mix: Mix,
 }
 
 /// Everything about a session that needs no GPU or audio device, so it can be built on a worker thread.
@@ -366,7 +396,10 @@ impl Prepared {
 pub fn prepare(cfg: SessionConfig, ss: f32) -> Result<Prepared, String> {
     let t = std::time::Instant::now();
     let mut raw_map = Beatmap::parse_file(&cfg.map)?;
-    if !cfg.map_slider_body {
+    if !cfg.map_colors {
+        // the skin's own colors take their place
+        raw_map.combo_colors.clear();
+        raw_map.slider_border = None;
         raw_map.slider_track = None;
     }
     let mut mod_map = raw_map.clone();
@@ -433,7 +466,11 @@ pub struct Session {
     pub ended: bool,
     pub playing: bool,
     offset_ms: f32,
+    /// The automatic offset, when it is on: empty while the music is being read, then what was found (`None`: the music could not
+    /// be read).
+    auto: Option<Arc<std::sync::OnceLock<Option<crate::sync::Offsets>>>>,
     speed: f32,
+    stars: Option<f32>,
     pub info: String,
     pub sprites: usize,
     pub sliders: usize,
@@ -460,15 +497,24 @@ impl Session {
         let n_samples = samples.len();
         let (n_events, n_loops) = (events.len(), loops.len());
         let clock0 = cfg.resume.map(|(c, _)| c.clamp(start_ms, end_ms)).unwrap_or(start_ms);
-        let audio = if cfg.audio { open_audio(&map, samples, events, loops, (clock0 - cfg.offset_ms).max(0.0), cfg.volume) } else { None };
+        let audio = if cfg.audio { open_audio(&map, samples, events, loops, (clock0 - cfg.offset_ms).max(0.0), cfg.volume, cfg.mix) } else { None };
         let mut audio = audio;
         if let Some(a) = &mut audio {
             a.player.set_speed(cfg.speed.clamp(0.05, 4.0));
             a.speed = cfg.speed.clamp(0.05, 4.0);
         }
         let _ = (load_ms, n_samples, n_events, n_loops);
-        let info = format_info(&map, &skin);
-        Session { map_path: cfg.map.clone(), raw_map, map, skin, scene, base, renderer, frame: Frame::default(), audio, follow: cfg.follow.clone(), built_ss: ss, clock_ms: clock0, start_ms, end_ms, ended: false, playing: cfg.resume.map(|(_, p)| p).unwrap_or(true), offset_ms: cfg.offset_ms, speed: cfg.speed.clamp(0.05, 4.0), info, sprites: 0, sliders: 0 }
+        let info = format_info(&map, &skin, cfg.stars);
+        // the automatic offset is worked out beside the session; until it is there, only the music offset applies
+        let auto = (cfg.auto_offset && cfg.audio).then(|| {
+            let cell = Arc::new(std::sync::OnceLock::new());
+            let (out, timing) = (cell.clone(), raw_map.clone());
+            std::thread::spawn(move || {
+                let _ = out.set(crate::sync::estimate(&timing));
+            });
+            cell
+        });
+        Session { map_path: cfg.map.clone(), raw_map, map, skin, scene, base, renderer, frame: Frame::default(), audio, follow: cfg.follow.clone(), built_ss: ss, clock_ms: clock0, start_ms, end_ms, ended: false, playing: cfg.resume.map(|(_, p)| p).unwrap_or(true), offset_ms: cfg.offset_ms, auto, speed: cfg.speed.clamp(0.05, 4.0), stars: cfg.stars, info, sprites: 0, sliders: 0 }
     }
 
     /// The session is on screen: its music starts (easing in) if it is playing.
@@ -540,6 +586,15 @@ impl Session {
         move || (base_sheet(&skin, &map, ss), ss)
     }
 
+    /// The map's page on osu.ppy.sh, when it was uploaded.
+    pub fn map_link(&self) -> Option<String> {
+        if self.raw_map.online_id > 0 {
+            Some(format!("https://osu.ppy.sh/b/{}", self.raw_map.online_id))
+        } else {
+            (self.raw_map.online_set_id > 0).then(|| format!("https://osu.ppy.sh/beatmapsets/{}", self.raw_map.online_set_id))
+        }
+    }
+
     pub fn apply_base(&mut self, base: Sheet, ss: f32) {
         self.base = base;
         self.built_ss = ss;
@@ -560,9 +615,26 @@ impl Session {
     pub fn scale(&self) -> f32 {
         self.renderer.scale
     }
+    /// The offset of the music at map time `t`: the music offset, and the automatic one when it is on.
+    fn offset_at(&self, t: f32) -> f32 {
+        // (while the song is still being listened to, and when it cannot be told, the usual offset)
+        self.offset_ms + self.auto.as_ref().map_or(0.0, |a| a.get().and_then(|o| o.as_ref()).map_or(crate::sync::TYPICAL, |o| o.at(t)))
+    }
+
+    /// What the automatic offset found, for the interface (`None` when it is off).
+    pub fn auto_offset_text(&self) -> Option<String> {
+        let a = self.auto.as_ref()?;
+        Some(match a.get() {
+            None => "Listening to the song...".into(),
+            Some(None) => crate::sync::untold(),
+            Some(Some(o)) => o.describe(),
+        })
+    }
+
     fn seek_audio(&mut self) {
+        let off = self.offset_at(self.clock_ms);
         if let Some(a) = &mut self.audio {
-            a.seek_music(self.clock_ms - self.offset_ms);
+            a.seek_music(self.clock_ms - off);
             a.seek_events(self.clock_ms);
         }
     }
@@ -610,6 +682,15 @@ impl Session {
 
     pub fn set_volume(&mut self, v: f32) {
         if let Some(a) = &mut self.audio {
+            a.set_volume(v);
+        }
+    }
+
+    /// Change how loud the music and the hit sounds are against each other, and whether the map's hit sound volumes count.
+    pub fn set_mix(&mut self, mix: Mix) {
+        if let Some(a) = &mut self.audio {
+            a.mix = mix;
+            let v = a.volume;
             a.set_volume(v);
         }
     }
@@ -664,7 +745,7 @@ impl Session {
         scene.hidden = self.scene.hidden;
         self.renderer.set_geoms(&scene.geoms);
         self.scene = scene;
-        self.info = format_info(&self.map, &self.skin);
+        self.info = format_info(&self.map, &self.skin, self.stars);
     }
 
     pub fn set_hit_lighting(&mut self, on: bool) {
@@ -691,8 +772,8 @@ impl Session {
         self.clock_ms += dt.min(50.0) * self.speed;
         // the audio device is the master clock while there is music left to play; once it has ended the clock runs on its own
         if let Some(a) = self.audio.as_ref().filter(|a| !a.player.empty()) {
-            // follow it gently so frames stay smooth
-            let ap = a.pos_ms() + self.offset_ms;
+            // follow it gently so frames stay smooth (a change of the automatic offset between timing sections eases in the same way)
+            let ap = a.pos_ms() + self.offset_at(self.clock_ms);
             let err = ap - self.clock_ms;
             if std::time::Instant::now() < a.ignore_until {
                 // just sought: the clock leads
@@ -735,11 +816,12 @@ impl Fading {
     }
 }
 
-fn format_info(map: &Beatmap, skin: &Skin) -> String {
+fn format_info(map: &Beatmap, skin: &Skin, stars: Option<f32>) -> String {
     let cs = format!("{:.1}", map.cs);
     let cs = cs.trim_end_matches(".0");
     let ar = format!("{:.1}", map.ar);
     let ar = ar.trim_end_matches(".0");
-    format!("{} [{}]\nCS {} · AR {} · {}", map.title, map.version, cs, ar, skin.name)
+    let stars = stars.filter(|s| *s > 0.0).map(|s| format!("{s:.2}★ · ")).unwrap_or_default();
+    format!("{} [{}]\n{stars}CS {} · AR {} · {}", map.title, map.version, cs, ar, skin.name)
 }
 

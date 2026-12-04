@@ -416,6 +416,11 @@ impl Studio {
         if self.cfg.muted { 0.0 } else { self.cfg.volume }
     }
 
+    /// How loud the music and the hit sounds are against the volume, as the session takes it.
+    pub fn mix(&self) -> preview_window::session::Mix {
+        preview_window::session::Mix { music: self.cfg.music_volume, hits: self.cfg.hit_volume, map_volumes: self.cfg.map_hit_volumes }
+    }
+
     fn session_config(&self, map: PathBuf) -> SessionConfig {
         SessionConfig {
             map,
@@ -439,8 +444,12 @@ impl Studio {
             hard_rock: self.cfg.mod_hr,
             hidden: self.cfg.mod_hd,
             resume: None,
-            map_slider_body: self.cfg.map_slider_body,
+            map_colors: self.cfg.map_colors,
             map_hitsounds: self.cfg.map_hitsounds,
+            auto_offset: self.cfg.auto_offset,
+            mix: self.mix(),
+            // (looked up on the worker once the map is known)
+            stars: None,
         }
     }
 
@@ -457,15 +466,17 @@ impl Studio {
         let spec = keep.map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| self.cfg.map.clone());
         let songs = self.cfg.songs.clone();
         let library = self.cfg.library.clone();
+        let stars = paths::star_range(self.cfg.stars_min, self.cfg.stars_max);
         let mut template = self.session_config(PathBuf::new());
         // only when the same map is kept; a new map starts from its beginning
         template.resume = if keep_same { self.resume } else { None };
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         std::thread::spawn(move || {
             let r = paths::ensure_skin(&template.skin)
-                .and_then(|_| paths::resolve_map(&spec, if songs.is_empty() { None } else { Some(&songs) }, &library))
+                .and_then(|_| paths::resolve_map(&spec, if songs.is_empty() { None } else { Some(&songs) }, &library, stars))
                 .and_then(|map| {
                     let mut cfg = template;
+                    cfg.stars = paths::map_stars(&map, &songs);
                     cfg.map = map;
                     session::prepare(cfg, ss)
                 })

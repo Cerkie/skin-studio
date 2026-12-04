@@ -22,7 +22,7 @@ async fn run() {
         Beatmap::parse_file(&PathBuf::from(p)).expect("map")
     } else {
         let seed = arg("--random").and_then(|s| s.parse().ok()).unwrap_or(1u64);
-        let (p, bm) = game::library::random_map(&songs, seed).expect("no map found");
+        let (p, bm) = game::library::random_map(&songs, seed, None).expect("no map found");
         println!("map: {}", p.display());
         bm
     };

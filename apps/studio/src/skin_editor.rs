@@ -1025,7 +1025,7 @@ pub fn toolbar(ui: &mut Ui, st: &mut Studio, _right: f32) {
             ("Open a skin (.osk)...", "", "A skin archive (.osk or .zip)", true),
             ("Open a skin folder...", "", "A skin's folder", true),
             ("Open a picture...", "", "A single PNG picture", true),
-            ("Save", "Ctrl+S", "Save what is open on this page", can_save),
+            ("Save", "Ctrl+S", "Save what is open on this page. A picture is written over the file it came from; the first original is kept in a .skin-studio-backup folder next to it.", can_save),
             ("Save as...", "Ctrl+Shift+S", "Save the picture as a new file", st.skin_ed.current.is_some()),
             ("Close skin", "", "Close the skin (unsaved changes are dropped)", can_save),
         ];
@@ -1752,7 +1752,7 @@ fn edits_page(ui: &mut Ui, st: &mut Studio) {
         changed = true;
     }
     if n == 0 && !st.skin_ed.add_open {
-        th::note(ui, "No edits yet. Use + Add edit; the edits are applied from the first to the last.");
+        th::note(ui, "No edits yet. Add one with + Add edit; they apply from the first to the last.");
     }
     if n > 1 && th::button_wide(ui, "Remove every edit", Kind::Dark, true).clicked() {
         st.skin_ed.ops.clear();
@@ -1814,18 +1814,17 @@ fn edits_page(ui: &mut Ui, st: &mut Studio) {
         }
         if !active_ops.is_empty() && many_frames {
             let base = engine::elements::split_name(&cur.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()).0;
-            if th::button_wide(ui, &format!("Apply to all {} frames of {base}", frames.len()), Kind::Purple, true).on_hover_text("The same edits on every frame of this animation (at this resolution)").clicked() {
+            if th::button_wide(ui, &format!("Apply to all {} frames of {base}", frames.len()), Kind::Purple, true).on_hover_text("The same edits on every frame of this animation, sized to each one.").clicked() {
                 run_batch(st, frames, active_ops.clone());
             }
         }
+        // sizes in pixels follow each picture (`Op::for_picture`)
+        let batch_tip = "Sizes in pixels follow each picture: an @2x gets twice the blur radius of a 1x, a resize keeps its proportions, and a crop is only done on pictures of this size.";
         if !active_ops.is_empty() && many {
             let lbl = if q.is_empty() { format!("Apply to all {} pictures", targets.len()) } else { format!("Apply to {} filtered pictures", targets.len()) };
-            if th::button_wide(ui, &lbl, Kind::Dark, true).clicked() {
+            if th::button_wide(ui, &lbl, Kind::Dark, true).on_hover_text(batch_tip).clicked() {
                 run_batch(st, targets, active_ops.clone());
             }
-        }
-        if !active_ops.is_empty() && (many_frames || many) {
-            th::note(ui, "Sizes in pixels follow each picture: an @2x gets twice the blur radius of a 1x, a resize keeps its proportions, and a crop is only done on pictures of this size.");
         }
         if st.skin_ed.last_batch && th::button_wide(ui, "Undo the last batch", Kind::Dark, true).on_hover_text("Put back every file the last batch changed or made").clicked() {
             undo_batch(st, &dir);
@@ -1991,11 +1990,11 @@ fn undo_batch(st: &mut Studio, dir: &Path) {
 fn scan_page(ui: &mut Ui, st: &mut Studio) {
     th::section_header(ui, "Scan");
     let Some(dir) = st.skin_ed.dir.clone() else {
-        th::note(ui, "Open a skin folder or .osk on the Pictures page to scan its assets for banding, haloing, aliasing, noise, and poor 1x downscales.");
+        th::note(ui, "Open a skin folder or .osk on the Pictures page to scan it.");
         return;
     };
     let btn_label = if st.skin_ed.scan_running { "Scanning..." } else { "Scan skin for issues" };
-    if th::button_wide(ui, btn_label, Kind::Accent, !st.skin_ed.scan_running).clicked() {
+    if th::button_wide(ui, btn_label, Kind::Accent, !st.skin_ed.scan_running).on_hover_text("Checks every PNG for poor 1x downscales, banding, halos, aliasing and noise, and the skin as a whole: skin.ini, 1x and @2x pairs, file sizes and animation frames. 1×1 blank files are skipped.").clicked() {
         st.skin_ed.scan_running = true;
         st.status = "Scanning skin assets...".into();
         let (tx, ctx) = (st.tx.clone(), st.ctx.clone());
@@ -2010,7 +2009,6 @@ fn scan_page(ui: &mut Ui, st: &mut Studio) {
             ctx.request_repaint();
         });
     }
-    th::note(ui, "Checks every PNG for 1x vs @2x downscale ringing, gradient banding, bright/dark edge haloing, diagonal aliasing, and flat-region noise, and the skin as a whole: skin.ini, 1x and @2x pairs, file sizes and animation frames. 1×1 blank files are skipped.");
     missing_elements(ui, st);
     let Some(report) = st.skin_ed.scan_report.clone() else { return };
     let clean = report.total_files.saturating_sub(report.flagged.len() + report.skipped_blank);
@@ -2330,8 +2328,7 @@ fn output_page(ui: &mut Ui, st: &mut Studio) {
         small_line(ui, &format!("The result is {w} × {h} pixels"));
     }
     let mut out = st.skin_ed.output;
-    th::switch_row(ui, "outdither", "Dither when rounding to 8 bit", &mut out.dither);
-    th::note(ui, "Every edit is done in 32-bit floating point. Only the saved file is rounded to 8 bit, dithered for how osu! draws it. Files are always 8 bit: osu! rounds 16-bit files down without dither, which brings the bands back.");
+    th::tipped(ui, "Edits are done in 32-bit float; only the saved file is rounded to 8 bit, dithered for how osu! draws it. Files are always 8 bit: osu! rounds finer files down without dither, which brings the bands back.", |ui| th::switch_row(ui, "outdither", "Dither when rounding to 8 bit", &mut out.dither));
     if out != st.skin_ed.output {
         st.skin_ed.output = out;
         let (tx, ctx) = (st.tx.clone(), st.ctx.clone());
@@ -2339,24 +2336,23 @@ fn output_page(ui: &mut Ui, st: &mut Studio) {
     }
     th::subsection_header(ui, "Scale full skin (@2x / 1x)");
     let has_dir = st.skin_ed.dir.is_some();
-    if th::switch_row(ui, "save-1x", "Saving an @2x also writes its 1x", &mut st.cfg.save_1x) {
+    if th::tipped(ui, "Made by area-averaging, so it has no ringing; the old 1x is backed up first.", |ui| th::switch_row(ui, "save-1x", "Saving an @2x also writes its 1x", &mut st.cfg.save_1x)) {
         st.cfg.save();
     }
-    if th::button_wide(ui, "Generate missing 1x from @2x", Kind::Purple, has_dir).clicked() {
+    let down_tip = "Area-averaged, so there is no ringing. 1×1 blank PNGs are skipped, and overwritten files are backed up into .skin-studio-backup.";
+    if th::button_wide(ui, "Generate missing 1x from @2x", Kind::Purple, has_dir).on_hover_text(down_tip).clicked() {
         run_skin_scale(st, ScaleJob::DownMissing);
     }
-    if th::button_wide(ui, "Regenerate all 1x from @2x", Kind::Dark, has_dir).clicked() {
+    if th::button_wide(ui, "Regenerate all 1x from @2x", Kind::Dark, has_dir).on_hover_text(down_tip).clicked() {
         run_skin_scale(st, ScaleJob::DownAll);
     }
     let modes: Vec<String> = Resample::ALL.iter().map(|m| m.name().to_string()).collect();
     if let Some(k) = th::dropdown_row(ui, "scaleupmode", "Upscale mode (1x → @2x)", st.skin_ed.scale_up_mode.name(), &modes) {
         st.skin_ed.scale_up_mode = Resample::ALL[k];
     }
-    if th::button_wide(ui, "Generate missing @2x from 1x", Kind::Dark, has_dir).clicked() {
+    if th::button_wide(ui, "Generate missing @2x from 1x", Kind::Dark, has_dir).on_hover_text("Made with the upscale mode above. 1×1 blank PNGs are skipped.").clicked() {
         run_skin_scale(st, ScaleJob::UpMissing(st.skin_ed.scale_up_mode));
     }
-    th::note(ui, "Downscaling always area-averages with zero ringing. 1×1 blank PNGs are skipped, and overwritten files are backed up into .skin-studio-backup.");
-    th::note(ui, "Save writes the picture over the file it came from (the first original is kept in a .skin-studio-backup folder next to it); Save as writes a new file. Export .osk is in the toolbar.");
     // Backup restore viewer (uses the cached `backups` list, so no filesystem I/O per frame)
     if let Some(dir) = st.skin_ed.dir.clone() {
         let backups = st.skin_ed.backups.clone();
@@ -2546,15 +2542,15 @@ fn op_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, op: &mut Op, i: 
                 bufs.remove(&format!("rh{i}"));
             }
             let names: Vec<String> = Resample::ALL.iter().map(|m| m.name().to_string()).collect();
-            if let Some(k) = th::dropdown_row(ui, &format!("rm{i}"), "How to resample", mode.name(), &names) {
+            let tip = if hd {
+                "An @2x keeps an even size, so its 1x is exactly half. Smaller always averages the pixels each new one covers, so nothing rings. Larger: Smooth blends, Crisp is sharper but never overshoots, Pixels keeps hard pixels."
+            } else {
+                "Smaller always averages the pixels each new one covers, so nothing rings. Larger: Smooth blends, Crisp is sharper but never overshoots, Pixels keeps hard pixels."
+            };
+            if let Some(k) = th::tipped(ui, tip, |ui| th::dropdown_row(ui, &format!("rm{i}"), "How to resample", mode.name(), &names)) {
                 *mode = Resample::ALL[k];
                 ch = true;
             }
-            th::note(ui, if hd {
-                "An @2x keeps an even size, so its 1x is exactly half. Smaller always averages the pixels each new one covers, so nothing rings; larger: Smooth blends, Crisp is sharper but never overshoots, Pixels keeps hard pixels."
-            } else {
-                "Smaller always averages the pixels each new one covers, so nothing rings. Larger: Smooth blends, Crisp is sharper but never overshoots, Pixels keeps hard pixels."
-            });
         }
         Op::Flip { horizontal } => {
             let mut h = *horizontal;
@@ -2581,8 +2577,7 @@ fn op_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, op: &mut Op, i: 
         }
         Op::Trim { threshold, keep_center } => {
             ch |= slider_def(ui, &format!("tr{i}"), "Empty up to an alpha of", threshold, 0.0, 0.5, Some(0.0), |v| format!("{:.0}%", v * 100.0));
-            ch |= th::switch_row(ui, &format!("trc{i}"), "Keep it centered", keep_center);
-            th::note(ui, "osu! draws most elements by their middle: kept centered, the same is taken from opposite sides, so it stays where it was in game.");
+            ch |= th::tipped(ui, "osu! draws most elements by their middle. Kept centered, the same is taken from opposite sides, so it stays where it was in game.", |ui| th::switch_row(ui, &format!("trc{i}"), "Keep it centered", keep_center));
         }
         Op::Adjust { brightness, contrast, saturation, hue } => {
             ch |= slider_def(ui, &format!("ab{i}"), "Brightness", brightness, -1.0, 1.0, Some(0.0), |v| format!("{:+.0}", v * 100.0));
@@ -2621,18 +2616,23 @@ fn op_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, op: &mut Op, i: 
             ch |= slider_def(ui, &format!("bl{i}"), "Blur radius", sigma, 0.1, 20.0, Some(1.5), |v| format!("{v:.1} px"));
         }
         Op::Sharpen { amount, sigma } => {
-            ch |= slider_def(ui, &format!("sa{i}"), "Amount", amount, 0.0, 3.0, Some(0.8), |v| format!("{:.0}%", v * 100.0));
-            ch |= slider_def(ui, &format!("ss{i}"), "Radius", sigma, 0.3, 6.0, Some(1.2), |v| format!("{v:.1} px"));
-            th::note(ui, "Held between the pixels around each one, so it leaves no halos.");
+            ch |= th::tipped(ui, "Held between the pixels around each one, so it leaves no halos.", |ui| {
+                let a = slider_def(ui, &format!("sa{i}"), "Amount", amount, 0.0, 3.0, Some(0.8), |v| format!("{:.0}%", v * 100.0));
+                let b = slider_def(ui, &format!("ss{i}"), "Radius", sigma, 0.3, 6.0, Some(1.2), |v| format!("{v:.1} px"));
+                a | b
+            });
         }
         Op::Dehalo(o) => {
-            ch |= th::switch_row(ui, &format!("hf{i}"), "Fine dehalo (spares lines)", &mut o.fine);
+            ch |= th::tipped(ui, "After vs-jetpack's dehalo_alpha and fine_dehalo.", |ui| th::switch_row(ui, &format!("hf{i}"), "Fine dehalo (spares lines)", &mut o.fine));
             ch |= slider(ui, &format!("hb{i}"), "Blur", &mut o.blur, 0.5, 4.0, |v| format!("{v:.2}"));
             ch |= slider(ui, &format!("hl{i}"), "Low sensitivity", &mut o.lowsens, -1.0, 100.0, |v| if v < 0.0 { "no mask".into() } else { format!("{v:.0}") });
             ch |= slider(ui, &format!("hh{i}"), "High sensitivity", &mut o.highsens, -1.0, 100.0, |v| if v < 0.0 { "no mask".into() } else { format!("{v:.0}") });
             ch |= slider(ui, &format!("hs{i}"), "Supersampling", &mut o.ss, 1.0, 3.0, |v| format!("{v:.2}x"));
-            ch |= slider(ui, &format!("hbr{i}"), "Bright halo strength", &mut o.brightstr, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
-            ch |= slider(ui, &format!("hd{i}"), "Dark halo strength", &mut o.darkstr, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+            ch |= th::tipped(ui, "Bright halos are taken away by the bright strength, dark ones by the dark strength.", |ui| {
+                let a = slider(ui, &format!("hbr{i}"), "Bright halo strength", &mut o.brightstr, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+                let b = slider(ui, &format!("hd{i}"), "Dark halo strength", &mut o.darkstr, 0.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+                a | b
+            });
             ch |= slider_u8(ui, &format!("hi{i}"), "Iterations", &mut o.iterations, 1, 5);
             if o.fine {
                 ch |= slider_u8(ui, &format!("hx{i}"), "Halo width (px)", &mut o.rx, 1, 8);
@@ -2646,7 +2646,6 @@ fn op_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, op: &mut Op, i: 
             }
             ch |= target_row(ui, &format!("ht{i}"), &mut o.target);
             ch |= mask_controls(ui, &format!("hk{i}"), &mut o.mask, true);
-            th::note(ui, "After vs-jetpack's dehalo_alpha and fine_dehalo. Bright halos are taken away by the bright strength, dark ones by the dark strength.");
         }
         Op::Denoise(o) => {
             let names: Vec<String> = DenoiseKind::ALL.iter().map(|k| k.name().to_string()).collect();
@@ -2663,17 +2662,15 @@ fn op_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, op: &mut Op, i: 
                 ch |= slider(ui, &format!("nsr{i}"), "Difference", &mut o.sigma_r, 1.0, 60.0, |v| format!("{v:.0} levels"));
             }
             ch |= target_row(ui, &format!("nt{i}"), &mut o.target);
-            ch |= mask_controls(ui, &format!("nm{i}"), &mut o.mask, true);
-            th::note(ui, "The mask is turned around by default: noise is taken out away from the edges, so details stay sharp.");
+            ch |= th::tipped(ui, "The mask is turned around by default: noise is taken out away from the edges, so details stay sharp.", |ui| mask_controls(ui, &format!("nm{i}"), &mut o.mask, true));
         }
         Op::AntiAlias(o) => {
-            ch |= slider(ui, &format!("ar{i}"), "Working size", &mut o.rfactor, 1.0, 4.0, |v| format!("{v:.1}x"));
+            ch |= th::tipped(ui, "Edges are smoothed along their own direction, within the mask, at a larger size. (Not the neural scalers of vs-jetpack.)", |ui| slider(ui, &format!("ar{i}"), "Working size", &mut o.rfactor, 1.0, 4.0, |v| format!("{v:.1}x")));
             ch |= slider(ui, &format!("ae{i}"), "Reach along an edge", &mut o.reach, 1.0, 12.0, |v| format!("{v:.1} px"));
             ch |= slider_u8(ui, &format!("ap{i}"), "Passes", &mut o.passes, 1, 6);
             ch |= th::switch_row(ui, &format!("af{i}"), "Clean up afterwards", &mut o.postfilter);
             ch |= target_row(ui, &format!("at{i}"), &mut o.target);
             ch |= mask_controls(ui, &format!("am{i}"), &mut o.mask, true);
-            th::note(ui, "Edges are smoothed along their own direction, within the mask, at a larger size. (Not the neural scalers of vs-jetpack.)");
         }
         Op::Expand { amount, fill } => {
             if let Some(v) = num_row(ui, bufs, &format!("ex{i}"), "On every side (px)", *amount) {
@@ -2689,7 +2686,13 @@ fn op_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, op: &mut Op, i: 
         Op::Deband { radius, threshold, iterations, grain, grain_size, kind, mono, room, luma, limit, elast, protect, adv, target } => {
             use edit::DebandMode as M;
             let modes: Vec<String> = M::ALL.iter().map(|m| m.name().to_string()).collect();
-            if let Some(k) = th::dropdown_row(ui, &format!("dmode{i}"), "Method", adv.mode.name(), &modes) {
+            let tip = match adv.mode {
+                M::Relax => "Rebuilds the smooth gradient the bands were rounded from, then relaxes it as far as the stored levels allow. Steps larger than the largest band step stay sharp, unless the slope around them explains them. Works on the picture as it would be saved (rounded to whole levels first), so it fits best before blur or resize.",
+                M::Curve => "Rebuilds each band as a smooth curve between its neighbors. Steps larger than the largest band step stay sharp, unless the slope around them explains them. Works on the picture as it would be saved (rounded to whole levels first), so it fits best before blur or resize.",
+                M::Rebuild => "Rebuilds each band as a straight slope between its neighbors (leaves faint creases where the slope bends).",
+                M::Smooth => "Averages nearby pixels that differ by less than the threshold. For pictures that were already blurred or resized.",
+            };
+            if let Some(k) = th::tipped(ui, tip, |ui| th::dropdown_row(ui, &format!("dmode{i}"), "Method", adv.mode.name(), &modes)) {
                 adv.mode = M::ALL[k];
                 if adv.mode == M::Smooth && adv.thr1 == 0.0 {
                     // vszip's two extra limits: wide for the references (slopes are no reason to stop), the line limit as the threshold
@@ -2736,12 +2739,6 @@ fn op_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, op: &mut Op, i: 
             }
             ch |= mask_controls(ui, &format!("dmk{i}"), protect, false);
             ch |= th::switch_row(ui, &format!("dx{i}"), "Make room for cut-off glows", room);
-            th::note(ui, match adv.mode {
-                M::Relax => "Rebuilds the smooth gradient the bands were rounded from, then relaxes it as far as the stored levels allow. Steps larger than the largest band step stay sharp, unless the slope around them explains them. Works on the picture as it would be saved (rounded to whole levels first), so it fits best before blur or resize.",
-                M::Curve => "Rebuilds each band as a smooth curve between its neighbors. Steps larger than the largest band step stay sharp, unless the slope around them explains them. Works on the picture as it would be saved (rounded to whole levels first), so it fits best before blur or resize.",
-                M::Rebuild => "Rebuilds each band as a straight slope between its neighbors (leaves faint creases where the slope bends).",
-                M::Smooth => "Averages nearby pixels that differ by less than the threshold. For pictures that were already blurred or resized.",
-            });
         }
     }
     ch

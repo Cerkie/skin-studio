@@ -296,7 +296,7 @@ impl App {
             }
         }
         let sv = match &l.session {
-            Some(s) => SessionView { loaded: true, clock: s.clock_ms, start: s.start_ms, end: s.end_ms, playing: s.playing, info: s.info.clone() },
+            Some(s) => SessionView { loaded: true, clock: s.clock_ms, start: s.start_ms, end: s.end_ms, playing: s.playing, info: s.info.clone(), auto_offset: s.auto_offset_text(), link: s.map_link() },
             None => SessionView::default(),
         };
         let t_prep = t0.elapsed();
@@ -381,6 +381,9 @@ impl App {
             }
             if let Some(v) = out.volume {
                 s.set_volume(v);
+            }
+            if let Some(m) = out.mix {
+                s.set_mix(m);
             }
             if let Some(v) = out.offset {
                 s.set_offset(v);

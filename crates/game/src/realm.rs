@@ -541,11 +541,28 @@ pub fn file_path(dir: &Path, hash: &str) -> PathBuf {
     dir.join("files").join(&hash[..1]).join(&hash[..2]).join(hash)
 }
 
+/// The folder a set is copied to: named by the smallest of its file hashes, so the same set always lands in the same folder.
+fn set_folder(set: &LazerSet) -> PathBuf {
+    let key = set.files.iter().map(|(_, h)| h.as_str()).min().unwrap_or("none");
+    std::env::temp_dir().join("skinstudio").join("lazer").join(&key[..key.len().min(16)])
+}
+
+/// The star rating lazer worked out for a difficulty that was copied out of its library (by `random_map` or `materialize_set`);
+/// `None` for any other file.
+pub fn stars_of(dir: &Path, osu: &Path) -> Option<f32> {
+    let (folder, name) = (osu.parent()?, osu.file_name()?.to_str()?);
+    if folder.parent()? != std::env::temp_dir().join("skinstudio").join("lazer") {
+        return None;
+    }
+    let lib = library_cached(dir).ok()?;
+    // (by the file and the folder: a set that is in the library twice has the same folder)
+    lib.1.iter().find(|m| m.file == name && set_folder(&lib.0[m.set]) == folder).map(|m| m.stars).filter(|s| *s > 0.0)
+}
+
 /// Copy the parts of a set that the preview needs (difficulties, music, hit sounds) under their own names, and return the
 /// folder.
 fn materialize(dir: &Path, set: &LazerSet, all: bool) -> R<PathBuf> {
-    let key = set.files.iter().map(|(_, h)| h.as_str()).min().unwrap_or("none");
-    let dest = std::env::temp_dir().join("skinstudio").join("lazer").join(&key[..key.len().min(16)]);
+    let dest = set_folder(set);
     for (name, hash) in &set.files {
         let ext = Path::new(name).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         if !(ext == "osu" || (all && matches!(ext.as_str(), "mp3" | "ogg" | "wav"))) || name.contains("..") || hash.len() < 2 {
@@ -576,14 +593,18 @@ fn xorshift(s: &mut u64) -> u64 {
     *s
 }
 
-/// A random osu!standard difficulty from the lazer library, copied to a temporary folder.
+/// When the database file last changed (and its size): what the caches below are kept by.
+fn db_stamp(dir: &Path) -> Option<(std::time::SystemTime, u64)> {
+    std::fs::metadata(dir.join("client.realm")).ok().and_then(|m| Some((m.modified().ok()?, m.len())))
+}
+
 /// The sets with a difficulty in them, read once and kept until the database file changes (reading it is most of the time a
 /// random map takes).
 fn sets_with_maps(dir: &Path) -> R<std::sync::Arc<Vec<LazerSet>>> {
     use std::sync::{Arc, Mutex};
     type Cached = (PathBuf, Option<(std::time::SystemTime, u64)>, Arc<Vec<LazerSet>>);
     static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
-    let stamp = std::fs::metadata(dir.join("client.realm")).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+    let stamp = db_stamp(dir);
     if let Some((d, s, sets)) = CACHE.lock().unwrap().as_ref() {
         if d == dir && *s == stamp && stamp.is_some() {
             return Ok(sets.clone());
@@ -594,12 +615,55 @@ fn sets_with_maps(dir: &Path) -> R<std::sync::Arc<Vec<LazerSet>>> {
     Ok(sets)
 }
 
-pub fn random_map(dir: &Path, seed: u64) -> R<PathBuf> {
+/// The library with its star ratings (`read_library`), kept the same way.
+fn library_cached(dir: &Path) -> R<std::sync::Arc<(Vec<LazerSet>, Vec<LazerMap>)>> {
+    use std::sync::{Arc, Mutex};
+    type Cached = (PathBuf, Option<(std::time::SystemTime, u64)>, Arc<(Vec<LazerSet>, Vec<LazerMap>)>);
+    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+    let stamp = db_stamp(dir);
+    if let Some((d, s, lib)) = CACHE.lock().unwrap().as_ref() {
+        if d == dir && *s == stamp && stamp.is_some() {
+            return Ok(lib.clone());
+        }
+    }
+    let lib = Arc::new(read_library(dir)?);
+    *CACHE.lock().unwrap() = Some((dir.to_path_buf(), stamp, lib.clone()));
+    Ok(lib)
+}
+
+/// Whether a difficulty can be played in the preview: osu!standard, with sliders and a few hundred objects.
+fn suitable(bm: &crate::beatmap::Beatmap) -> bool {
+    bm.mode == 0 && bm.objects.len() >= 150 && bm.objects.iter().any(|o| matches!(o.kind, crate::beatmap::Kind::Slider(_)))
+}
+
+/// A random osu!standard difficulty from the lazer library, copied to a temporary folder; with `stars`, one whose star rating (as
+/// lazer worked it out) is in that range.
+pub fn random_map(dir: &Path, seed: u64, stars: Option<(f32, f32)>) -> R<PathBuf> {
+    let mut s = seed | 1;
+    if let Some((lo, hi)) = stars {
+        let lib = library_cached(dir)?;
+        let (sets, maps) = (&lib.0, &lib.1);
+        let fit: Vec<&LazerMap> = maps.iter().filter(|m| m.stars > 0.0 && m.stars >= lo && m.stars <= hi).collect();
+        if fit.is_empty() {
+            return Err(format!("The osu!lazer library has no map {}.", crate::library::star_range_text(lo, hi)));
+        }
+        for _ in 0..300 {
+            let m = fit[(xorshift(&mut s) % fit.len() as u64) as usize];
+            let set = &sets[m.set];
+            // the difficulty alone first, so rejected sets cost almost nothing
+            let Ok(folder) = materialize(dir, set, false) else { continue };
+            let f = folder.join(&m.file);
+            let Ok(bm) = crate::beatmap::Beatmap::parse_file(&f) else { continue };
+            if suitable(&bm) && materialize(dir, set, true).is_ok() && bm.audio_path().is_file() {
+                return Ok(f);
+            }
+        }
+        return Err(format!("No playable map {} was found in the osu!lazer library.", crate::library::star_range_text(lo, hi)));
+    }
     let sets = sets_with_maps(dir)?;
     if sets.is_empty() {
         return Err("The lazer library has no beatmaps.".into());
     }
-    let mut s = seed | 1;
     for _ in 0..300 {
         let set = &sets[(xorshift(&mut s) % sets.len() as u64) as usize];
         let osus: Vec<&(String, String)> = set.files.iter().filter(|(n, _)| n.to_lowercase().ends_with(".osu")).collect();
@@ -608,10 +672,8 @@ pub fn random_map(dir: &Path, seed: u64) -> R<PathBuf> {
         let Ok(folder) = materialize(dir, set, false) else { continue };
         let f = folder.join(name);
         let Ok(bm) = crate::beatmap::Beatmap::parse_file(&f) else { continue };
-        if bm.mode == 0 && bm.objects.len() >= 150 && bm.objects.iter().any(|o| matches!(o.kind, crate::beatmap::Kind::Slider(_))) {
-            if materialize(dir, set, true).is_ok() && bm.audio_path().is_file() {
-                return Ok(f);
-            }
+        if suitable(&bm) && materialize(dir, set, true).is_ok() && bm.audio_path().is_file() {
+            return Ok(f);
         }
     }
     Err("No suitable map found in the lazer library.".into())
@@ -647,9 +709,16 @@ mod tests {
         assert!(maps.iter().any(|m| m.date_ranked.is_some_and(|d| d > 1_167_609_600)));
         assert!(maps.iter().filter(|m| m.bpm > 20.0 && m.bpm < 1000.0 && m.length > 1000.0).count() * 10 > n * 9);
         eprintln!("played {}, ranked {}, submitted {}, with source {}", maps.iter().filter(|m| m.last_played.is_some()).count(), maps.iter().filter(|m| m.date_ranked.is_some()).count(), maps.iter().filter(|m| m.date_submitted.is_some()).count(), maps.iter().filter(|m| !m.source.is_empty()).count());
-        let m = random_map(&dir, 7).unwrap();
+        let m = random_map(&dir, 7, None).unwrap();
         eprintln!("random map {}", m.display());
         assert!(m.is_file());
+        // and one in a star range, which has that rating
+        let m = random_map(&dir, 7, Some((5.0, 6.0))).unwrap();
+        let name = m.file_name().unwrap().to_string_lossy().to_string();
+        assert!(maps.iter().any(|d| d.file == name && (5.0..=6.0).contains(&d.stars)), "{}", m.display());
+        // and its rating can be found again from the copied file
+        let s = stars_of(&dir, &m);
+        assert!(s.is_some_and(|s| (5.0..=6.0).contains(&s)), "{s:?} for {}", m.display());
     }
 }
 
