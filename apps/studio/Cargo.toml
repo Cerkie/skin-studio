@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-engine = { version = "0.1.0", path = "../../crates/engine" }
+engine = { path = "../../crates/engine" }
 game = { path = "../../crates/game" }
 preview-window = { path = "../../crates/preview-window" }
 preview = { path = "../../crates/preview" }

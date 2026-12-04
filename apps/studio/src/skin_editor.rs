@@ -2357,7 +2357,7 @@ fn output_page(ui: &mut Ui, st: &mut Studio) {
     }
     th::note(ui, "Downscaling always area-averages with zero ringing. 1×1 blank PNGs are skipped, and overwritten files are backed up into .skin-studio-backup.");
     th::note(ui, "Save writes the picture over the file it came from (the first original is kept in a .skin-studio-backup folder next to it); Save as writes a new file. Export .osk is in the toolbar.");
-    // Backup restore viewer (uses cached `backups` list — zero per-frame filesystem I/O)
+    // Backup restore viewer (uses the cached `backups` list, so no filesystem I/O per frame)
     if let Some(dir) = st.skin_ed.dir.clone() {
         let backups = st.skin_ed.backups.clone();
         if !backups.is_empty() {

@@ -6,9 +6,9 @@ license.workspace = true
 
 [dependencies]
 game = { path = "../game" }
-engine = { version = "0.1.0", path = "../engine" }
+engine = { path = "../engine" }
 pollster = "1.0.1"
-preview = { version = "0.1.0", path = "../preview" }
+preview = { path = "../preview" }
 rodio = "0.23.0"
 wgpu = "30.0.2"
 winit = "0.30.13"
