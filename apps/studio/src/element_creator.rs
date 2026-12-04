@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
-use engine::create::{BlendMode, ElementDoc, ElementKind, FillStyle, GlowStyle, Layer, Shape, StrokeAlign};
+use engine::create::{BlendMode, ElementDoc, ElementKind, FillStyle, GlowStyle, Layer, Shape, StrokeAlign, TextFont};
 use engine::edit::{self, Resample};
 use engine::img::Img;
 
@@ -128,7 +128,7 @@ impl CreatorState {
     /// Render at even `@2x` dimensions and write both `<name>@2x.png` and zero-ringing area-averaged `<name>.png`,
     /// backing up any existing files into `.skin-studio-backup/` and storing editable JSON in `.skin-studio-elements/`.
     pub fn save_to_skin(&mut self, dir: &Path, output: edit::Output) -> Result<(PathBuf, PathBuf), String> {
-        let raw_stem = self.doc.name.trim().trim_end_matches(".png").trim_end_matches("@2x").trim();
+        let raw_stem = self.doc.name.trim().trim_end_matches(".png").trim_end_matches("@2x").trim().to_string();
         let stem = if raw_stem.is_empty() { self.doc.kind.file_stem() } else { raw_stem };
         // Keep @2x dimensions even so 1x is an exact 2:1 area-average.
         self.doc.width = (self.doc.width.clamp(2, 2048) + 1) & !1;
@@ -168,6 +168,11 @@ pub enum CreatorAction {
     None,
     SaveToSkin,
     SendToEdits,
+    /// Show the element in the gameplay preview, in a copy of the skin.
+    PreviewInGame,
+    /// Choose the picture of layer `n` (a picture layer) or the font file of a text layer.
+    PickImage(usize),
+    PickFont(usize),
 }
 
 fn c_slider(ui: &mut Ui, id: &str, label: &str, v: &mut f32, min: f32, max: f32, def: f32, show: impl Fn(f32) -> String) -> bool {
@@ -249,12 +254,36 @@ pub fn draw_panel(ui: &mut Ui, cr: &mut CreatorState, skin_dir: Option<&Path>) -
     let mut discrete = false;
     let mut action = CreatorAction::None;
 
-    let kinds: Vec<String> = ElementKind::ALL.iter().map(|k| k.label().to_string()).collect();
-    if let Some(idx) = th::dropdown_row(ui, "cr-kind", "Element template", cr.doc.kind.label(), &kinds) {
+    let kinds: Vec<String> = ElementKind::ALL.iter().map(|k| k.label()).collect();
+    if let Some(idx) = th::dropdown_row(ui, "cr-kind", "Element template", &cr.doc.kind.label(), &kinds) {
         cr.select_kind(ElementKind::ALL[idx], skin_dir);
     }
+    if let ElementKind::Number(d) = cr.doc.kind {
+        // the ten combo numbers share one template: the digit is changed in the name and in the text
+        let mut f = d as f32;
+        if c_slider(ui, "cr-digit", "Digit", &mut f, 0.0, 9.0, 1.0, |v| format!("{v:.0}")) {
+            let nd = f.round().clamp(0.0, 9.0) as u8;
+            let (old, new) = (d.to_string(), nd.to_string());
+            cr.doc.kind = ElementKind::Number(nd);
+            if cr.doc.name == format!("default-{d}") {
+                cr.doc.name = format!("default-{nd}");
+            }
+            for l in &mut cr.doc.layers {
+                if let Shape::Text { text, .. } = &mut l.shape {
+                    if *text == old {
+                        *text = new.clone();
+                    }
+                }
+            }
+            cr.bufs.clear();
+            changed = true;
+            discrete = true;
+        }
+    }
     if cr.doc.kind.is_combo_tinted() {
-        th::note(ui, "osu! multiplies this element by the active combo color in-game. Keep the base white or grayscale, and use the Combo tint pill on the canvas to preview it.");
+        th::note(ui, "osu! multiplies this element by the combo color. Keep it white or gray; the Combo tint pill on the canvas shows it tinted.");
+    } else if cr.doc.kind == ElementKind::SliderBall {
+        th::note(ui, "osu! tints the slider ball with the combo color when skin.ini allows it (AllowSliderBallTint).");
     }
     if th::text_row(ui, "cr-name", "Filename (without @2x.png)", &mut cr.doc.name).changed() {
         cr.dirty = true;
@@ -265,6 +294,9 @@ pub fn draw_panel(ui: &mut Ui, cr: &mut CreatorState, skin_dir: Option<&Path>) -
     let save_lbl = if cr.dirty { "Save to skin (@2x + 1x) *" } else { "Save to skin (@2x + 1x)" };
     if th::button_wide(ui, save_lbl, Kind::Accent, skin_dir.is_some()).on_hover_text("Write <name>@2x.png and zero-ringing <name>.png into the open skin (Ctrl+S)").clicked() {
         action = CreatorAction::SaveToSkin;
+    }
+    if th::button_wide(ui, "Preview in game", Kind::Dark, skin_dir.is_some()).on_hover_text("Play a map with this element in a copy of the skin (the skin itself is not changed)").clicked() {
+        action = CreatorAction::PreviewInGame;
     }
     if skin_dir.is_none() {
         th::note(ui, "Open a skin folder or .osk on the Pictures page to save directly into it, or send the element to Edits to save anywhere.");
@@ -291,19 +323,24 @@ pub fn draw_panel(ui: &mut Ui, cr: &mut CreatorState, skin_dir: Option<&Path>) -
 
     if cr.add_open {
         let r_def = (cr.doc.width.min(cr.doc.height) as f32 * 0.35).clamp(12.0, 120.0);
-        let choices: [(&str, Shape); 6] = [
+        let choices: [(&str, Shape); 10] = [
             ("Disc", Shape::Disc { radius: r_def }),
             ("Ring", Shape::Ring { radius: r_def, thickness: 10.0 }),
+            ("Arc", Shape::Arc { radius: r_def, thickness: 10.0, start: -90.0, sweep: 120.0 }),
             ("Rounded rect", Shape::RoundedRect { width: r_def * 1.6, height: r_def * 1.6, corner: 16.0 }),
             ("Polygon", Shape::Polygon { sides: 6, radius: r_def, corner: 6.0 }),
+            ("Star", Shape::Star { points: 5, outer: r_def, inner: r_def * 0.42 }),
             ("Chevron", Shape::Chevron { size: r_def * 0.6, thickness: 12.0, spread: r_def * 0.5 }),
             ("Crosshair", Shape::Crosshair { length: r_def * 0.35, thickness: 5.0, gap: 6.0 }),
+            ("Text", Shape::Text { text: "1".into(), size: r_def * 1.4, font: TextFont::RoundDigits }),
+            ("Picture", Shape::Image { path: String::new(), scale: 1.0 }),
         ];
         let labels: Vec<&str> = choices.iter().map(|c| c.0).collect();
         if let Some(k) = th::button_grid(ui, &labels, 2, Kind::Dark) {
             let n = cr.doc.layers.len();
             cr.collapsed = (0..n).collect();
-            cr.doc.layers.push(Layer::new(choices[k].0, choices[k].1));
+            let (name, shape) = choices[k].clone();
+            cr.doc.layers.push(Layer::new(name, shape));
             cr.add_open = false;
             cr.bufs.clear();
             changed = true;
@@ -394,7 +431,11 @@ pub fn draw_panel(ui: &mut Ui, cr: &mut CreatorState, skin_dir: Option<&Path>) -
         if !folded {
             let max_r = (cr.doc.width.max(cr.doc.height) as f32 * 0.6).max(64.0);
             let l = &mut cr.doc.layers[i];
-            changed |= layer_controls(ui, &mut cr.bufs, l, i, max_r);
+            let (c, pick) = layer_controls(ui, &mut cr.bufs, l, i, max_r);
+            changed |= c;
+            if let Some(p) = pick {
+                action = p;
+            }
         }
         ui.add_space(6.0);
     }
@@ -443,8 +484,10 @@ pub fn draw_panel(ui: &mut Ui, cr: &mut CreatorState, skin_dir: Option<&Path>) -
     action
 }
 
-fn layer_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, l: &mut Layer, i: usize, max_r: f32) -> bool {
+/// The controls of one layer: whether something changed, and a file to choose (a picture layer's picture, a text layer's font).
+fn layer_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, l: &mut Layer, i: usize, max_r: f32) -> (bool, Option<CreatorAction>) {
     let mut ch = false;
+    let mut pick = None;
     ch |= th::text_row(ui, &format!("cln{i}"), "Layer name", &mut l.name).changed();
 
     // Shape controls
@@ -480,6 +523,45 @@ fn layer_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, l: &mut Layer
             ch |= c_slider(ui, &format!("csxt{i}"), "Thickness", thickness, 1.0, 24.0, 5.0, |v| format!("{v:.1} px"));
             ch |= c_slider(ui, &format!("csxg{i}"), "Center gap", gap, 0.0, 64.0, 6.0, |v| format!("{v:.1} px"));
         }
+        Shape::Arc { radius, thickness, start, sweep } => {
+            ch |= c_slider(ui, &format!("csar{i}"), "Radius", radius, 1.0, max_r, 112.0, |v| format!("{v:.1} px"));
+            ch |= c_slider(ui, &format!("csat{i}"), "Thickness", thickness, 1.0, 64.0, 10.0, |v| format!("{v:.1} px"));
+            ch |= c_slider(ui, &format!("csas{i}"), "Starts at", start, -180.0, 180.0, -90.0, |v| format!("{v:+.0}°"));
+            ch |= c_slider(ui, &format!("csaw{i}"), "Length", sweep, 1.0, 360.0, 120.0, |v| format!("{v:.0}°"));
+        }
+        Shape::Star { points, outer, inner } => {
+            let mut p = *points as f32;
+            if c_slider(ui, &format!("cstp{i}"), "Points", &mut p, 3.0, 16.0, 5.0, |v| format!("{:.0}", v)) {
+                *points = p.round().clamp(3.0, 16.0) as u8;
+                ch = true;
+            }
+            ch |= c_slider(ui, &format!("csto{i}"), "Outer radius", outer, 2.0, max_r, 80.0, |v| format!("{v:.1} px"));
+            ch |= c_slider(ui, &format!("csti{i}"), "Inner radius", inner, 1.0, max_r, 34.0, |v| format!("{v:.1} px"));
+        }
+        Shape::Text { text, size, font } => {
+            ch |= th::text_row(ui, &format!("cstx{i}"), "Text", text).changed();
+            ch |= c_slider(ui, &format!("csts{i}"), "Size", size, 4.0, max_r * 2.0, 96.0, |v| format!("{v:.0} px"));
+            let fonts = ["Inter".to_string(), "Rounded digits".to_string(), "Font file...".to_string()];
+            if let Some(k) = th::dropdown_row(ui, &format!("cstf{i}"), "Font", font.name(), &fonts) {
+                match k {
+                    0 => *font = TextFont::Inter,
+                    1 => *font = TextFont::RoundDigits,
+                    _ => pick = Some(CreatorAction::PickFont(i)),
+                }
+                ch |= k < 2;
+            }
+            if let TextFont::File(p) = font {
+                let shown = Path::new(p.as_str()).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+                th::note(ui, &format!("Font: {shown}"));
+            }
+        }
+        Shape::Image { path, scale } => {
+            let shown = Path::new(path.as_str()).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "none".into());
+            if th::button_wide(ui, &format!("Picture: {shown}"), Kind::Dark, true).on_hover_text("Choose a PNG").clicked() {
+                pick = Some(CreatorAction::PickImage(i));
+            }
+            ch |= c_slider(ui, &format!("csis{i}"), "Scale", scale, 0.05, 4.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+        }
     }
 
     ch |= c_slider(ui, &format!("cop{i}"), "Opacity", &mut l.opacity, 0.0, 1.0, 1.0, |v| format!("{:.0}%", v * 100.0));
@@ -498,7 +580,7 @@ fn layer_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, l: &mut Layer
     if let Some(k) = th::dropdown_row(ui, &format!("cfk{i}"), "Fill style", l.fill.kind_name(), &fill_kinds) {
         if k != l.fill.kind_index() {
             l.fill = match k {
-                0 => FillStyle::Solid { color: [1.0, 1.0, 1.0], alpha: 1.0 },
+                0 => FillStyle::Solid { color: [1.0, 1.0, 1.0] },
                 1 => FillStyle::Radial { inner: [1.0, 1.0, 1.0], inner_a: 1.0, outer: [0.6, 0.6, 0.6], outer_a: 0.9, power: 1.4 },
                 _ => FillStyle::Linear { top: [1.0, 1.0, 1.0], top_a: 1.0, bottom: [0.75, 0.78, 0.88], bottom_a: 1.0, angle: 90.0 },
             };
@@ -506,9 +588,9 @@ fn layer_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, l: &mut Layer
         }
     }
     match &mut l.fill {
-        FillStyle::Solid { color, alpha } => {
-            ch |= color_field(ui, bufs, &format!("cfs{i}"), "Fill color", color);
-            ch |= c_slider(ui, &format!("cfsa{i}"), "Fill alpha", alpha, 0.0, 1.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+        FillStyle::Solid { color } => {
+            let label = if matches!(l.shape, Shape::Image { .. }) { "Tint" } else { "Fill color" };
+            ch |= color_field(ui, bufs, &format!("cfs{i}"), label, color);
         }
         FillStyle::Radial { inner, inner_a, outer, outer_a, power } => {
             ch |= color_field(ui, bufs, &format!("cfri{i}"), "Inner color", inner);
@@ -548,7 +630,7 @@ fn layer_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, l: &mut Layer
         ch |= color_field(ui, bufs, &format!("cglc{i}"), "Glow color", color);
         ch |= c_slider(ui, &format!("cgls{i}"), "Glow intensity", intensity, 0.0, 1.5, 0.6, |v| format!("{:.0}%", v * 100.0));
     }
-    ch
+    (ch, pick)
 }
 
 /// Apply a display-only osu! combo tint multiply to an `Img` for canvas preview (never saved to disk).

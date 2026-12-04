@@ -407,7 +407,7 @@ fn infer_seamless(frames: &[Img], ratio: usize, fps: f32, notes: &mut Vec<String
             notes.push("Color keyframes: only the first and last colors were read (a 2-key estimate).".into());
         }
     }
-    notes.push(format!("Recognised the seamless line: CS about {cs:.1}, thickness {thick:.1}, opacity {amax:.2}, overlap {ov}."));
+    notes.push(format!("Recognized the seamless line: CS about {cs:.1}, thickness {thick:.1}, opacity {amax:.2}, overlap {ov}."));
     notes.push("Only the line's own timing was recovered. If it was also animated (spin, slide, ...) those keyframes are not inferred; the match score shows how much that matters.".into());
     Some(st)
 }

@@ -5,6 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+# text layers of the element creator (already in the workspace through `game`, the same version)
+fontdue = "0.9.5"
 png = "0.18.1"
 rayon = "1.12.0"
 serde = { version = "1", features = ["derive"] }

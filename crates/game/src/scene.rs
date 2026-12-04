@@ -81,9 +81,10 @@ impl Frame {
 }
 
 /// Static mesh of one slider's body: a triangle strip per path segment plus round caps, as a flat vertex list of
-/// `(x, y, d)` where d is 0 on the path and 1 at the border, in view units.
+/// `(x, y, ox, oy)`: the position in view units and the offset from the path over the radius, whose length (taken per
+/// pixel) is 0 on the path and 1 at the border, so strips and caps agree exactly where they meet.
 pub struct SliderGeom {
-    pub verts: Vec<[f32; 3]>,
+    pub verts: Vec<[f32; 4]>,
     /// Per segment: vertex range of the quad.
     pub quads: Vec<Range<u32>>,
     /// Per path point: vertex range of its round cap (empty for the extra points on straight stretches).
@@ -102,25 +103,28 @@ const CAP: usize = 48;
 
 impl SliderGeom {
     /// The strip between two points: a double-sided quad whose third coordinate is the distance from the centre line.
-    pub fn quad_verts(a: P, b: P, n: P, radius: f32, out: &mut Vec<[f32; 3]>) {
+    pub fn quad_verts(a: P, b: P, n: P, radius: f32, out: &mut Vec<[f32; 4]>) {
         let (nx, ny) = (n[0] * radius, n[1] * radius);
-        let v = |p: P, off: f32, d: f32| [p[0] + nx * off, p[1] + ny * off, d];
-        let tri = [(a, 1.0, 1.0), (a, 0.0, 0.0), (b, 1.0, 1.0), (a, 0.0, 0.0), (b, 0.0, 0.0), (b, 1.0, 1.0), (a, 0.0, 0.0), (a, -1.0, 1.0), (b, 0.0, 0.0), (a, -1.0, 1.0), (b, -1.0, 1.0), (b, 0.0, 0.0)];
-        for (p, off, d) in tri {
-            out.push(v(p, off, d));
+        let v = |p: P, off: f32| [p[0] + nx * off, p[1] + ny * off, off, 0.0];
+        let tri = [(a, 1.0), (a, 0.0), (b, 1.0), (a, 0.0), (b, 0.0), (b, 1.0), (a, 0.0), (a, -1.0), (b, 0.0), (a, -1.0), (b, -1.0), (b, 0.0)];
+        for (p, off) in tri {
+            out.push(v(p, off));
         }
     }
 
     /// A round cap: a circumscribed polygon, so its flat sides sit exactly on the circle and meet the strips without notches.
-    pub fn cap_verts(c: P, radius: f32, out: &mut Vec<[f32; 3]>) {
+    pub fn cap_verts(c: P, radius: f32, out: &mut Vec<[f32; 4]>) {
         let rim = radius / (std::f32::consts::PI / CAP as f32).cos();
+        let half = std::f32::consts::PI / CAP as f32;
         for k in 0..CAP {
-            let (a0, a1) = (k as f32 / CAP as f32 * std::f32::consts::TAU, (k + 1) as f32 / CAP as f32 * std::f32::consts::TAU);
-            out.push([c[0], c[1], 0.0]);
-            // the third coordinate is the true distance from the path over the radius, so it reads 1 on the circle itself and
-            // matches the strips exactly where they overlap (no depth ties, no seams)
-            out.push([c[0] + rim * (a0 + std::f32::consts::PI / CAP as f32).cos(), c[1] + rim * (a0 + std::f32::consts::PI / CAP as f32).sin(), rim / radius]);
-            out.push([c[0] + rim * (a1 + std::f32::consts::PI / CAP as f32).cos(), c[1] + rim * (a1 + std::f32::consts::PI / CAP as f32).sin(), rim / radius]);
+            let (a0, a1) = (k as f32 / CAP as f32 * std::f32::consts::TAU + half, (k + 1) as f32 / CAP as f32 * std::f32::consts::TAU + half);
+            out.push([c[0], c[1], 0.0, 0.0]);
+            // the offset is interpolated as a vector, so its length is the true distance from the centre everywhere in the
+            // fan (a single interpolated distance reads too far along each flat side and leaves seams against the strips)
+            for a in [a0, a1] {
+                let (cs, sn) = (a.cos(), a.sin());
+                out.push([c[0] + rim * cs, c[1] + rim * sn, rim / radius * cs, rim / radius * sn]);
+            }
         }
     }
 
@@ -138,6 +142,9 @@ impl SliderGeom {
 }
 
 fn build_geom(pts: &[P], origin: P, radius: f32) -> SliderGeom {
+    // a slider of one point (no length, no control points) is a body of one point
+    let one = [pts[0], pts[0]];
+    let pts = if pts.len() < 2 { &one[..] } else { pts };
     // thin out nearly collinear dense points so long sliders stay cheap
     let mut orig: Vec<P> = vec![pts[0]];
     for p in &pts[1..pts.len() - 1] {
@@ -217,6 +224,8 @@ pub struct Scene {
     pub argon: bool,
     /// Size of the cursor and its trail, 1 = the skin's own size.
     pub cursor_scale: f32,
+    /// The cursor and its trail are drawn (they can be hidden to watch the followpoints alone).
+    pub show_cursor: bool,
     /// The glow that flashes around a hit circle (off unless asked for).
     pub hit_lighting: bool,
     /// lazer's "snaking in" and "snaking out" slider settings (both on by default).
@@ -240,6 +249,8 @@ pub struct Scene {
     pub(crate) overlap: f32,
     pub(crate) overlay_above: bool,
     pub(crate) ball_tint: bool,
+    /// The reverse arrow is the legacy default skin's (LegacyReverseArrow then turns it black on a light combo color).
+    arrow_default: bool,
     /// (time, position, linear_hold) keyframes of osu!lazer's `OsuAutoGenerator` cursor movement between objects.
     cursor_keys: Vec<(f32, P, bool)>,
 }
@@ -283,9 +294,14 @@ impl Scene {
         let overlap = crate::skin::hitcircle_overlap(&skin);
         let overlay_above = skin.flag("hitcircleoverlayabovenumber", "hitcircleoverlayabovenumer", true);
         let ball_tint = skin.flag("allowsliderballtint", "allowsliderballtint", false);
+        let arrow_default = match (skin.find("reversearrow"), crate::lazer_legacy::legacy_default_skin_dir()) {
+            (Some((p, _)), Some(d)) => p.starts_with(d),
+            _ => false,
+        };
         let mut s = Scene {
             argon,
             cursor_scale: 1.0,
+            show_cursor: true,
             hit_lighting: false,
             snake_in: true,
             snake_out: true,
@@ -304,6 +320,7 @@ impl Scene {
             overlap,
             overlay_above,
             ball_tint,
+            arrow_default,
             cursor_keys: vec![],
         };
         s.cursor_keys = s.build_cursor_keys();
@@ -527,6 +544,13 @@ impl Scene {
     /// A circle (head of a circle or slider): body, number, overlay.
     #[allow(clippy::too_many_arguments)]
     fn circle(&self, out: &mut Frame, o: &HitObject, base: &str, pos: P, t: f32, appear: f32, hit_at: Option<f32>, show_number: bool) {
+        self.circle_with(out, o, base, pos, t, appear, hit_at, show_number, |_| {});
+    }
+
+    /// `circle`, with `between` drawn over the circle's body and under its overlay layer (the overlay and the number): lazer's
+    /// LegacySliderHeadHitCircle lifts that layer into the slider's OverlayElementContainer, on top of the reverse arrows there.
+    #[allow(clippy::too_many_arguments)]
+    fn circle_with(&self, out: &mut Frame, o: &HitObject, base: &str, pos: P, t: f32, appear: f32, hit_at: Option<f32>, show_number: bool, between: impl FnOnce(&mut Frame)) {
         let col = self.combo_colour(o);
         let name = if self.has(base) { base } else { "hitcircle" };
         let overlay = format!("{name}overlay");
@@ -544,6 +568,7 @@ impl Scene {
         if let Some(h) = hit_at {
             if t >= h {
                 if self.hidden {
+                    between(out);
                     return;
                 }
                 let u = frac(t, h, h + 240.0);
@@ -558,9 +583,11 @@ impl Scene {
             }
         }
         if alpha <= 0.0 {
+            between(out);
             return;
         }
         self.sprite(out, name, 0, pos, sc, 0.0, alpha, Some(col));
+        between(out);
         if !self.overlay_above {
             self.sprite(out, &overlay, 0, pos, sc, 0.0, alpha, None);
         }
@@ -732,6 +759,7 @@ impl Scene {
                             let whole = frac(t, appear, appear + self.fade_in) * (1.0 - frac(t, end, end + 240.0));
                             a = if self.snake_out { whole * (1.0 - frac(t, end, end + 40.0)) } else { whole };
                         }
+                        // the map's slider body colour is left out by the session when it is turned off
                         let track = map.slider_track.or_else(|| self.skin.ini.color("slidertrackoverride")).map(|c| [c[0] / 255.0, c[1] / 255.0, c[2] / 255.0]);
                         let col = track.unwrap_or(self.combo_colour(o));
                         let border = map.slider_border.or_else(|| self.skin.ini.color("sliderborder")).map(|c| [c[0] / 255.0, c[1] / 255.0, c[2] / 255.0]).unwrap_or([1.0; 3]);
@@ -789,6 +817,32 @@ impl Scene {
                         self.sprite(out, "sliderendcircle", 0, end_pos, self.scale, 0.0, ta, Some(ccol));
                         self.sprite(out, "sliderendcircleoverlay", 0, end_pos, self.scale, 0.0, ta, None);
                     }
+                    // ticks
+                    if self.has("sliderscorepoint") {
+                        for span in 0..s.slides {
+                            for &tick in &s.ticks {
+                                let f = if span % 2 == 1 { 1.0 - tick } else { tick };
+                                let span_start = o.time + span as f32 * s.span_duration;
+                                let tt = span_start + tick * s.span_duration;
+                                // SliderTick: pre-empt = half the time since the span began + 200 ms (66% of the slider's pre-empt in the first span)
+                                let ap = (span_start + (tt - span_start) * 0.5 - if span > 0 { 200.0 } else { self.preempt * 0.66 }).max(appear);
+                                if t < ap || t > tt + 150.0 {
+                                    continue;
+                                }
+                                let pos = to_view(s.path.at(f * s.length).0);
+                                let (mut al, mut sc) = (frac(t, ap, ap + 150.0), 0.5 + 0.5 * elastic_half(frac(t, ap, ap + 600.0)));
+                                if t >= tt {
+                                    let u = frac(t, tt, tt + 150.0);
+                                    al = 1.0 - ease_out_quint(u);
+                                    sc = 1.0 + 0.5 * ease_out_quad(u);
+                                }
+                                self.sprite(out, "sliderscorepoint", 0, pos, self.scale * sc, 0.0, al * alpha_whole, None);
+                            }
+                        }
+                    }
+                    // the repeats' circles (in order), and their arrows kept for later: LegacyReverseArrow lifts the arrow into the
+                    // slider's OverlayElementContainer, over every repeat circle and the head circle, under only the head's overlay layer
+                    let mut arrows: Vec<(P, f32, f32, f32)> = Vec::new();
                     for k in 1..s.slides {
                         let pass = o.time + k as f32 * s.span_duration;
                         let r = k - 1;
@@ -817,33 +871,16 @@ impl Scene {
                                 (aim, 1.3 - 0.3 * ease_out_quad(u))
                             }
                         };
-                        self.sprite(out, "reversearrow", 0, pos, self.scale * sc, rot, fade(t, from, adur) * whole, None);
+                        arrows.push((pos, self.scale * sc, rot, fade(t, from, adur) * whole));
                     }
-                    // ticks
-                    if self.has("sliderscorepoint") {
-                        for span in 0..s.slides {
-                            for &tick in &s.ticks {
-                                let f = if span % 2 == 1 { 1.0 - tick } else { tick };
-                                let span_start = o.time + span as f32 * s.span_duration;
-                                let tt = span_start + tick * s.span_duration;
-                                // SliderTick: pre-empt = half the time since the span began + 200 ms (66% of the slider's pre-empt in the first span)
-                                let ap = (span_start + (tt - span_start) * 0.5 - if span > 0 { 200.0 } else { self.preempt * 0.66 }).max(appear);
-                                if t < ap || t > tt + 150.0 {
-                                    continue;
-                                }
-                                let pos = to_view(s.path.at(f * s.length).0);
-                                let (mut al, mut sc) = (frac(t, ap, ap + 150.0), 0.5 + 0.5 * elastic_half(frac(t, ap, ap + 600.0)));
-                                if t >= tt {
-                                    let u = frac(t, tt, tt + 150.0);
-                                    al = 1.0 - ease_out_quint(u);
-                                    sc = 1.0 + 0.5 * ease_out_quad(u);
-                                }
-                                self.sprite(out, "sliderscorepoint", 0, pos, self.scale * sc, 0.0, al * alpha_whole, None);
-                            }
+                    // head circle, the reverse arrows over its body and under its overlay and number; the default skin's arrow is
+                    // black on a light combo color (LegacyReverseArrow: R + G + B > 600 / 255)
+                    let arrow_tint = (self.arrow_default && ccol[0] + ccol[1] + ccol[2] > 600.0 / 255.0).then_some([0.0; 3]);
+                    self.circle_with(out, o, "sliderstartcircle", p, t, appear, Some(o.time), true, |out| {
+                        for &(pos, sc, rot, a) in &arrows {
+                            self.sprite(out, "reversearrow", 0, pos, sc, rot, a, arrow_tint);
                         }
-                    }
-                    // head circle
-                    self.circle(out, o, "sliderstartcircle", p, t, appear, Some(o.time), true);
+                    });
                     // ball and follow circle while sliding
                     if t >= o.time && t <= end + 200.0 {
                         let tb = t.min(end);
@@ -914,6 +951,10 @@ impl Scene {
         }
         // the hit popups (300, GREAT with its rings) are left out of the preview, which is about the follow points
         // cursor trail then cursor
+        if !self.show_cursor {
+            out.flush(start, false);
+            return;
+        }
         let cs = self.cursor_scale;
         if self.argon {
             // ArgonCursorTrail, as in lazer's source: the soft dot texture is 5 units across (10 px, ScaleAdjust 2) and the trail
@@ -966,7 +1007,7 @@ fn press_timeline(map: &Beatmap) -> Vec<(f32, f32, f32)> {
         ev.push((o.time, true));
         ev.push((o.end_time + KEY_UP_DELAY + if matches!(o.kind, Kind::Spinner) { 1.0 } else { 0.0 }, false));
     }
-    ev.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap().then(b.1.cmp(&a.1)));
+    ev.sort_by(|a, b| a.0.total_cmp(&b.0).then(b.1.cmp(&a.1)));
     let mut segs: Vec<(f32, f32, f32)> = Vec::new();
     let mut down = 0i32;
     for (time, press) in ev {

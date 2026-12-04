@@ -10,7 +10,7 @@ use engine::atlas::Atlas;
 use engine::gen::Frame;
 use engine::presets;
 use engine::settings::{Settings, SEAMLESS};
-use preview_window::session::{self, Prepared, SessionConfig};
+use preview_window::session::{self, Session, SessionConfig};
 use serde_json::{json, Value};
 
 use crate::paths::{self, Config};
@@ -22,15 +22,13 @@ pub enum Tab {
     Timing,
     Look,
     Preview,
-    Export,
 }
 
-pub const TABS: [(Tab, &str); 5] = [
+pub const TABS: [(Tab, &str); 4] = [
     (Tab::Animation, "Animation"),
     (Tab::Timing, "Timing"),
     (Tab::Look, "Look"),
     (Tab::Preview, "Preview"),
-    (Tab::Export, "Export"),
 ];
 
 #[derive(Clone, Copy, Debug)]
@@ -39,7 +37,6 @@ pub enum PickKind {
     SkinEditSkinFolder,
     SkinEditPicture,
     SkinEditSaveAs,
-    SkinEditExportOsk,
     OpenSettings,
     SaveSettings,
     CustomImage,
@@ -51,19 +48,27 @@ pub enum PickKind {
     Songs,
     ExportDir,
     ImportDir,
+    /// The picture of layer `n` of the element creator, and the font file of a text layer.
+    CreatorImage(usize),
+    CreatorFont(usize),
 }
 
 pub enum Msg {
     SkinResult(u64, Arc<engine::img::Img>, Vec<(usize, usize)>, Arc<crate::skin_editor::Display>),
-    /// A thumbnail of a picture of the skin: the list it belongs to, the file, its size and premultiplied RGBA.
-    SkinThumb(u64, PathBuf, [usize; 2], Vec<u8>),
+    /// A thumbnail of a picture of the skin: the list it belongs to, the file, the picture's size, the thumbnail's size and premultiplied RGBA.
+    SkinThumb(u64, PathBuf, (u32, u32), [usize; 2], Vec<u8>),
     SkinScanDone(engine::scan::ScanReport),
     SkinReloadFiles { msg: String, modified: Vec<PathBuf>, resolved_downscale: Option<PathBuf> },
     /// The hit sound of the picked skin, found and decoded in the background: (the skin and the sound skin it is for, where it is, the sound).
     LogoSound((String, String), Option<PathBuf>, Option<preview_window::sfx::Clip>),
     Frames { frames: Vec<Frame>, atlas: Arc<Atlas>, fps: f32 },
-    Prepared(Result<Prepared, String>),
+    /// A map session, built (GPU parts and all) on a worker: the frame only has to show it.
+    Loaded(Result<Box<Session>, String>),
     Picked(PickKind, PathBuf),
+    /// The list of maps of a library, read in the background for the map browser.
+    MapIndex(crate::maps::Lib, Result<Arc<crate::maps::Index>, String>),
+    /// A map's background made into a thumbnail for the map browser (size and RGBA), or nothing when it has none that can be read.
+    MapThumb(String, Option<([usize; 2], Vec<u8>)>),
     Status(String),
     ImportDone(Result<engine::analyze::Analysis, String>),
     HistoryChanged,
@@ -94,6 +99,9 @@ pub struct Studio {
     pub dirty: bool,
     /// The text in the settings search box.
     pub search: String,
+    /// The search box of the panel is shown (it is a button until it is wanted), and wants the keyboard.
+    pub search_open: bool,
+    pub search_focus: bool,
     pub frames: Vec<Frame>,
     pub fps: f32,
     pub atlas: Option<Arc<Atlas>>,
@@ -132,7 +140,7 @@ pub struct Studio {
     pub anim_speed: f32,
     /// The animation preview: how many screen pixels each pixel of the animation gets (1 = real size). It is kept to what fits.
     pub anim_zoom: f32,
-    /// The interface size in use now (a factor of the system's scaling, whether chosen or automatic), and the size a slider is being
+    /// The interface size in use now (a factor of the system's scaling), and the size a slider is being
     /// dragged to (only applied when it is let go: the slider itself grows and shrinks with the interface).
     pub ui_now: f32,
     pub ui_pending: Option<f32>,
@@ -153,6 +161,17 @@ pub struct Studio {
     pub resolved_map: Option<PathBuf>,
     pub loading: bool,
     pub session_error: String,
+    /// The welcome card, opened again from the Guide button.
+    pub show_guide: bool,
+    /// The tour being shown and its step (`tour.rs`).
+    pub tour: Option<(crate::tour::Which, usize)>,
+    /// The gameplay preview plays a copy of the skin with an element of the creator in it (`skin_editor::preview_element`): the
+    /// copy, and the element's name.
+    pub element_preview: Option<(PathBuf, String)>,
+    /// The map browser.
+    pub maps: crate::maps::Picker,
+    /// The export window.
+    pub export: crate::export::ExportWin,
     pub tx: Sender<Msg>,
     pub rx: Receiver<Msg>,
     pub ctx: egui::Context,
@@ -162,9 +181,10 @@ impl Studio {
     pub fn new(ctx: egui::Context) -> Studio {
         let (tx, rx) = channel();
         let cfg = Config::load();
-        let skins = paths::detect_skins().into_iter().map(|(l, p)| (l, p.to_string_lossy().to_string())).collect();
+        let skins = paths::detect_skins(&cfg.songs).into_iter().map(|(l, p)| (l, p.to_string_lossy().to_string())).collect();
         let _ = paths::ensure_skin(std::path::Path::new(&cfg.skin)); // a skin of osu!lazer's database, copied out the first time
         let cfg_dock = (cfg.dock_open, cfg.dock_height);
+        let cfg_zoom = cfg.anim_zoom;
         let mut s = Studio {
             mode: if std::env::var("SKIN_STUDIO_TAB").is_ok_and(|v| v == "skin") { Mode::Skin } else { Mode::Followpoints },
             skin_ed: Default::default(),
@@ -173,6 +193,8 @@ impl Studio {
             path: None,
             dirty: false,
             search: String::new(),
+            search_open: false,
+            search_focus: false,
             frames: vec![],
             fps: 60.0,
             atlas: None,
@@ -183,7 +205,6 @@ impl Studio {
                 "timing" => Tab::Timing,
                 "look" => Tab::Look,
                 "preview" => Tab::Preview,
-                "export" => Tab::Export,
                 _ => Tab::Animation,
             },
             bufs: HashMap::new(),
@@ -207,7 +228,7 @@ impl Studio {
             skin_folder: Default::default(),
             motion: crate::motion::MotionState::from_config(&cfg_dock),
             anim_speed: 1.0,
-            anim_zoom: 1.0,
+            anim_zoom: cfg_zoom,
             ui_now: 1.0,
             ui_pending: None,
             anim_limit: (900.0, 900.0),
@@ -223,10 +244,16 @@ impl Studio {
             resolved_map: None,
             loading: false,
             session_error: String::new(),
+            show_guide: false,
+            tour: None,
+            element_preview: None,
+            maps: Default::default(),
+            export: Default::default(),
             tx,
             rx,
             ctx,
         };
+        s.skin_ed.pair_zoom = s.cfg.pair_zoom;
         // a settings file on the command line, or the last one used, opens right away
         let first = std::env::args().nth(1).filter(|a| !a.starts_with("--")).or_else(|| {
             let c = s.cfg.settings.clone();
@@ -269,6 +296,25 @@ impl Studio {
                         s.skin_ed.recompute(&tx, &c);
                     }
                 }
+                // SKIN_STUDIO_EDIT_PAGE=pictures|edits|scan|ini|output|create opens that page, SKIN_STUDIO_SCAN=1 scans the skin first, and
+                // SKIN_STUDIO_CREATE=n starts the creator on template n of `ElementKind::ALL`
+                if std::env::var("SKIN_STUDIO_SCAN").is_ok() {
+                    s.skin_ed.scan_report = Some(engine::scan::scan_skin(std::path::Path::new(&dir)));
+                    s.skin_ed.folded.insert("missing-open:Hit circles".into());
+                }
+                if let Some(k) = std::env::var("SKIN_STUDIO_CREATE").ok().and_then(|v| v.parse::<usize>().ok()) {
+                    s.skin_ed.creator.select_kind(engine::create::ElementKind::ALL[k.min(engine::create::ElementKind::ALL.len() - 1)], Some(std::path::Path::new(&dir)));
+                }
+                use crate::skin_editor::SkinPage as P;
+                match std::env::var("SKIN_STUDIO_EDIT_PAGE").unwrap_or_default().as_str() {
+                    "pictures" => s.skin_ed.page = P::Pictures,
+                    "edits" => s.skin_ed.page = P::Edits,
+                    "scan" => s.skin_ed.page = P::Scan,
+                    "ini" => s.skin_ed.page = P::Ini,
+                    "output" => s.skin_ed.page = P::Output,
+                    "create" => s.skin_ed.page = P::Create,
+                    _ => {}
+                }
             }
         }
         // SKIN_STUDIO_LANE=lane,key picks a lane of the motion editor and one of its keys (for checking it without clicking)
@@ -280,6 +326,23 @@ impl Studio {
             if let Some(k) = key {
                 s.motion.sel = vec![(lane, k)];
             }
+        }
+        // SKIN_STUDIO_OPEN=guide|maps|export|osk|tour:<timing|motion>[:step] opens that window (for checking it without clicking; osk
+        // with SKIN_STUDIO_EDIT)
+        let open = std::env::var("SKIN_STUDIO_OPEN").unwrap_or_default();
+        match open.as_str() {
+            "guide" => s.show_guide = true,
+            "maps" => s.maps.open = true,
+            "export" => s.export(),
+            "osk" => s.export_skin(),
+            // tour:timing[:step] or tour:motion[:step]
+            t if t.starts_with("tour") => {
+                let mut it = t.split(':').skip(1);
+                let w = if it.next() == Some("motion") { crate::tour::Which::Motion } else { crate::tour::Which::Timing };
+                crate::tour::start(&mut s, w);
+                crate::tour::go(&mut s, it.next().and_then(|n| n.parse().ok()).unwrap_or(0));
+            }
+            _ => {}
         }
         s.warm_logo_sound();
         s
@@ -356,13 +419,17 @@ impl Studio {
     fn session_config(&self, map: PathBuf) -> SessionConfig {
         SessionConfig {
             map,
-            skin: PathBuf::from(if self.cfg.skin.is_empty() { "argon" } else { &self.cfg.skin }),
+            skin: match &self.element_preview {
+                Some((dir, _)) => dir.clone(),
+                None => PathBuf::from(if self.cfg.skin.is_empty() { "argon" } else { &self.cfg.skin }),
+            },
             sound_skin: (!self.cfg.sound_skin.is_empty()).then(|| PathBuf::from(&self.cfg.sound_skin)),
             follow: self.atlas.clone(),
             audio: true,
             volume: self.effective_volume(),
             offset_ms: self.cfg.offset_ms,
             cursor_scale: self.cfg.cursor_scale,
+            show_cursor: self.cfg.show_cursor,
             hit_lighting: self.cfg.hit_lighting,
             snake_in: self.cfg.snake_in,
             snake_out: self.cfg.snake_out,
@@ -372,11 +439,14 @@ impl Studio {
             hard_rock: self.cfg.mod_hr,
             hidden: self.cfg.mod_hd,
             resume: None,
+            map_slider_body: self.cfg.map_slider_body,
+            map_hitsounds: self.cfg.map_hitsounds,
         }
     }
 
-    /// Start loading the map and skin on a worker thread; `ss` is the pixels per view unit it should be rasterized for.
-    pub fn start_session_load(&mut self, ss: f32) {
+    /// Start loading the map and skin on a worker thread; `ss` is the pixels per view unit it should be rasterized for, `gpu` where
+    /// it is drawn (device, queue, surface format and size). True when another map is coming (not the same one with a new skin).
+    pub fn start_session_load(&mut self, ss: f32, gpu: (wgpu::Device, wgpu::Queue, wgpu::TextureFormat, (u32, u32))) -> bool {
         self.load_session = false;
         self.session_error.clear();
         self.loading = true;
@@ -398,10 +468,12 @@ impl Studio {
                     let mut cfg = template;
                     cfg.map = map;
                     session::prepare(cfg, ss)
-                });
-            let _ = tx.send(Msg::Prepared(r));
+                })
+                .map(|p| Box::new(Session::finish(p, gpu.0, gpu.1, gpu.2, gpu.3)));
+            let _ = tx.send(Msg::Loaded(r));
             ctx.request_repaint();
         });
+        !keep_same
     }
 
     /// Settings changed: regenerate soon. Generation runs on a worker so typing never stalls.
@@ -444,8 +516,8 @@ impl Studio {
     }
 
     /// Handle every message that arrived from workers and dialogs. Returns a prepared session when one is ready.
-    pub fn drain(&mut self) -> Option<Prepared> {
-        let mut prepared = None;
+    pub fn drain(&mut self) -> Option<Box<Session>> {
+        let mut loaded = None;
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Frames { frames, atlas, fps } => {
@@ -455,15 +527,20 @@ impl Studio {
                     self.atlas = Some(atlas);
                     self.atlas_gen += 1;
                 }
-                Msg::Prepared(Ok(p)) => {
-                    self.resolved_map = Some(p.map_path().to_path_buf());
-                    prepared = Some(p);
+                Msg::Loaded(Ok(s)) => {
+                    self.resolved_map = Some(s.map_path.clone());
+                    loaded = Some(s);
                 }
-                Msg::Prepared(Err(e)) => {
+                Msg::Loaded(Err(e)) => {
                     self.loading = false;
                     self.session_error = e;
                 }
-                Msg::Status(s) => self.status = s,
+                Msg::Status(s) => {
+                    self.maps.fetching = false;
+                    self.status = s;
+                }
+                Msg::MapIndex(lib, r) => self.maps.built(lib, r),
+                Msg::MapThumb(key, img) => self.maps.got_thumb(&self.ctx, key, img),
                 Msg::SkinResult(gen, img, dims, display) => self.skin_ed.got_result(gen, img, dims, Some(display)),
                 Msg::LogoSound(key, path, clip) => {
                     if let Some(p) = &path {
@@ -472,7 +549,7 @@ impl Studio {
                     self.logo_sound = Some((key, path));
                     self.logo_warm = None;
                 }
-                Msg::SkinThumb(gen, path, size, rgba) => self.skin_ed.got_thumb(&self.ctx, gen, path, size, rgba),
+                Msg::SkinThumb(gen, path, dims, size, rgba) => self.skin_ed.got_thumb(&self.ctx, gen, path, dims, size, rgba),
                 Msg::SkinScanDone(report) => {
                     let msg = format!("Scanned {} files · {} flagged", report.total_files, report.flagged.len());
                     self.skin_ed.scan_running = false;
@@ -508,12 +585,26 @@ impl Studio {
                 Msg::Picked(kind, p) => self.picked(kind, p),
             }
         }
-        prepared
+        loaded
     }
 
     fn picked(&mut self, kind: PickKind, p: PathBuf) {
         let ps = p.to_string_lossy().to_string();
         match kind {
+            PickKind::SkinEditSkinFolder if !crate::skin_editor::skins_inside(&p).is_empty() => {
+                // a folder of skins (osu!stable's Skins folder): offer them in the Skin list rather than opening thousands of pictures as one skin
+                let inside = crate::skin_editor::skins_inside(&p);
+                let n = inside.len();
+                for q in inside.into_iter().rev() {
+                    let qs = q.to_string_lossy().to_string();
+                    if !self.skins.iter().any(|(_, s)| *s == qs) {
+                        let name = q.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
+                        self.skins.insert(0, (name, qs));
+                    }
+                }
+                self.skin_ed.page = crate::skin_editor::SkinPage::Pictures;
+                self.status = format!("That folder holds {n} skins: choose one from the Skin list");
+            }
             PickKind::SkinEditSkin | PickKind::SkinEditSkinFolder => match self.skin_ed.open_skin(&p) {
                 Ok(()) => {
                     let (tx, c) = (self.tx.clone(), self.ctx.clone());
@@ -531,10 +622,6 @@ impl Studio {
             PickKind::SkinEditSaveAs => match self.skin_ed.save_as(&p) {
                 Ok(()) => self.status = format!("Saved {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
                 Err(e) => self.status = format!("Could not save: {e}"),
-            },
-            PickKind::SkinEditExportOsk => match self.skin_ed.export_osk(&p) {
-                Ok(n) => self.status = format!("Packed {n} files into {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
-                Err(e) => self.status = format!("Could not pack the skin: {e}"),
             },
             PickKind::OpenSettings => match load_settings_file(&p) {
                 Ok(v) => {
@@ -576,6 +663,8 @@ impl Studio {
                 self.load_session = true;
             }
             PickKind::Map => {
+                self.maps.fetching = false;
+                self.maps.open = false;
                 self.cfg.map = ps;
                 self.cfg.save();
                 self.reroll_map = true;
@@ -584,28 +673,30 @@ impl Studio {
             PickKind::Songs => {
                 self.cfg.songs = ps;
                 self.cfg.save();
+                self.maps.forget_stable();
+                // the osu!stable install above it may have skins of its own
+                self.skins = paths::detect_skins(&self.cfg.songs).into_iter().map(|(l, p)| (l, p.to_string_lossy().to_string())).collect();
                 self.reroll_map = true;
                 self.load_session = true;
             }
             PickKind::ImportDir => self.import.folder = ps,
-            PickKind::ExportDir => {
-                let settings = self.settings.clone();
-                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-                std::thread::spawn(move || {
-                    let msg = match export(&settings, &p) {
-                        Ok(n) => {
-                            if let Some(d) = paths::config_dir() {
-                                state::history_add(&d, &settings, None);
-                            }
-                            let _ = tx.send(Msg::HistoryChanged);
-                            format!("Exported {n} images to {}. Set AnimationFramerate: {} in skin.ini.", p.display(), state::fmt_num(&settings["fps"]))
-                        }
-                        Err(e) => e,
-                    };
-                    let _ = tx.send(Msg::Status(msg));
-                    ctx.request_repaint();
-                });
+            PickKind::CreatorImage(i) | PickKind::CreatorFont(i) => {
+                let cr = &mut self.skin_ed.creator;
+                let before = cr.doc.clone();
+                if let Some(l) = cr.doc.layers.get_mut(i) {
+                    match &mut l.shape {
+                        engine::create::Shape::Image { path, .. } if matches!(kind, PickKind::CreatorImage(_)) => *path = ps,
+                        engine::create::Shape::Text { font, .. } if matches!(kind, PickKind::CreatorFont(_)) => *font = engine::create::TextFont::File(ps),
+                        _ => {}
+                    }
+                }
+                if cr.doc != before {
+                    cr.push_undo(before, false);
+                    cr.dirty = true;
+                    cr.invalidate();
+                }
             }
+            PickKind::ExportDir => self.export.picked(p),
         }
     }
 
@@ -618,7 +709,6 @@ impl Studio {
                 PickKind::SkinEditSkinFolder => rfd::FileDialog::new().set_title("Open a skin folder").pick_folder(),
                 PickKind::SkinEditPicture => rfd::FileDialog::new().set_title("Open a picture").add_filter("PNG image", &["png"]).pick_file(),
                 PickKind::SkinEditSaveAs => rfd::FileDialog::new().set_title("Save the picture as").add_filter("PNG image", &["png"]).save_file(),
-                PickKind::SkinEditExportOsk => rfd::FileDialog::new().set_title("Pack the skin into an .osk").set_file_name("skin.osk").add_filter("skin", &["osk"]).save_file(),
                 PickKind::OpenSettings => rfd::FileDialog::new().set_title("Open settings").add_filter("settings", &["json"]).pick_file(),
                 PickKind::SaveSettings => rfd::FileDialog::new().set_title("Save settings").set_file_name("followpoint-settings.json").add_filter("settings", &["json"]).save_file(),
                 PickKind::CustomImage => rfd::FileDialog::new().set_title("Choose the image").add_filter("PNG image", &["png"]).pick_file(),
@@ -636,6 +726,8 @@ impl Studio {
                 PickKind::Songs => rfd::FileDialog::new().set_title("Choose your osu! Songs folder").pick_folder(),
                 PickKind::ExportDir => rfd::FileDialog::new().set_title("Export followpoint images to").pick_folder(),
                 PickKind::ImportDir => rfd::FileDialog::new().set_title("Folder with followpoint-N.png files").pick_folder(),
+                PickKind::CreatorImage(_) => rfd::FileDialog::new().set_title("Choose a picture for the layer").add_filter("PNG image", &["png"]).pick_file(),
+                PickKind::CreatorFont(_) => rfd::FileDialog::new().set_title("Choose a font").add_filter("font", &["ttf", "otf"]).pick_file(),
             };
             if let Some(p) = r {
                 let _ = tx.send(Msg::Picked(kind, p));
@@ -685,8 +777,96 @@ impl Studio {
         self.status = "Reset to new settings (Ctrl+Z to undo)".into();
     }
 
+    /// Opens the export window.
     pub fn export(&mut self) {
-        self.pick(PickKind::ExportDir);
+        self.export.show(&self.cfg.export_recent, &self.skins);
+    }
+
+    /// Exports the frames into `dir` with the options of the export window, on a worker; the window closes.
+    pub fn export_to(&mut self, dir: PathBuf) {
+        let s = dir.to_string_lossy().to_string();
+        self.cfg.export_recent.retain(|r| r != &s);
+        self.cfg.export_recent.insert(0, s);
+        self.cfg.export_recent.truncate(4);
+        self.cfg.save();
+        self.export.open = false;
+        let (clean, open) = (self.cfg.export_clean, self.cfg.export_open);
+        let set_fps = self.cfg.export_set_fps && dir.join("skin.ini").is_file();
+        let settings = self.settings.clone();
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let fps = state::fmt_num(&settings["fps"]);
+            let msg = match export(&settings, &dir, clean) {
+                Ok((n, removed)) => {
+                    if let Some(d) = paths::config_dir() {
+                        state::history_add(&d, &settings, None);
+                    }
+                    let _ = tx.send(Msg::HistoryChanged);
+                    let mut msg = format!("Exported {n} images to {}.", dir.display());
+                    if removed > 0 {
+                        msg += &format!(" Removed {removed} old frames.");
+                    }
+                    if set_fps {
+                        match crate::export::set_ini_framerate(&dir, &fps) {
+                            Ok(()) => msg += &format!(" skin.ini now has AnimationFramerate: {fps}."),
+                            Err(e) => msg += &format!(" {e}"),
+                        }
+                    } else {
+                        msg += &format!(" Set AnimationFramerate: {fps} in skin.ini.");
+                    }
+                    if open {
+                        crate::export::open_path(&dir);
+                    }
+                    msg
+                }
+                Err(e) => e,
+            };
+            let _ = tx.send(Msg::Status(msg));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Opens the export window for the skin open in the skin editor.
+    pub fn export_skin(&mut self) {
+        let Some(dir) = self.skin_ed.dir.clone() else { return };
+        let name = Some(self.skin_ed.ini.name.trim().to_string()).filter(|n| !n.is_empty()).or_else(|| self.skin_ed.packed_from.as_deref().or(Some(dir.as_path())).and_then(|p| p.file_stem()).map(|n| n.to_string_lossy().to_string())).unwrap_or_default();
+        let ed = &self.skin_ed;
+        let unsaved = ed.dirty || ed.ini.dirty || ed.creator.dirty || ed.has_stash();
+        self.export.show_skin(&self.cfg.osk_recent, name, ed.pack_size(), unsaved);
+    }
+
+    /// Packs the skin open in the skin editor into an .osk in `dir` with the options of the export window, on a worker.
+    pub fn export_skin_to(&mut self, dir: PathBuf) {
+        let Some(skin) = self.skin_ed.dir.clone() else { return };
+        let s = dir.to_string_lossy().to_string();
+        self.cfg.osk_recent.retain(|r| r != &s);
+        self.cfg.osk_recent.insert(0, s);
+        self.cfg.osk_recent.truncate(4);
+        self.cfg.save();
+        self.export.open = false;
+        let dest = dir.join(self.export.osk_name());
+        let (open, import) = (self.cfg.export_open, self.cfg.osk_import);
+        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.status = format!("Packing {}...", dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+        let filling = self.skin_ed.filling();
+        std::thread::spawn(move || {
+            // (a skin still being filled is finished first)
+            let finished = filling.map(|f| f.finish()).unwrap_or(Ok(()));
+            let msg = match finished.and_then(|_| crate::skin_editor::SkinEditor::pack_osk(&skin, &dest)) {
+                Ok(n) => {
+                    if open {
+                        crate::export::open_path(&dir);
+                    }
+                    if import {
+                        crate::export::open_path(&dest);
+                    }
+                    format!("Packed {n} files into {}.", dest.display())
+                }
+                Err(e) => format!("Could not pack the skin: {e}"),
+            };
+            let _ = tx.send(Msg::Status(msg));
+            ctx.request_repaint();
+        });
     }
 
     pub fn apply_effect(&mut self, name: &str) {
@@ -786,26 +966,38 @@ fn write_png(path: &Path, w: usize, h: usize, rgba: &[u8]) -> Result<(), String>
     enc.write_header().map_err(|e| e.to_string())?.write_image_data(rgba).map_err(|e| e.to_string())
 }
 
-pub fn export(settings: &Value, dir: &Path) -> Result<usize, String> {
+/// Writes the frames into `dir` in the sizes the settings ask for; with `clean`, the followpoint frames already there that this did
+/// not write again (those of an earlier, longer animation, or of a size not exported now) are removed. Gives (written, removed).
+pub fn export(settings: &Value, dir: &Path, clean: bool) -> Result<(usize, usize), String> {
     let parsed = Settings::from_json(settings);
     let sizes: &[(usize, &str)] = match settings["export"].as_str().unwrap_or("1x") {
         "2x" => &[(2, "@2x")],
         "both" => &[(1, ""), (2, "@2x")],
         _ => &[(1, "")],
     };
-    let mut n = 0;
+    let mut written = std::collections::HashSet::new();
     for (scale, suffix) in sizes {
         let frames = engine::gen::build_frames(&parsed, *scale, &Default::default());
         for (i, f) in frames.iter().enumerate() {
-            let path = dir.join(format!("followpoint-{i}{suffix}.png"));
+            let name = format!("followpoint-{i}{suffix}.png");
+            let path = dir.join(&name);
             match f {
                 Some(img) => write_png(&path, img.w, img.h, &img.to_straight_u8())?,
                 None => write_png(&path, 1, 1, &[0, 0, 0, 0])?,
             }
-            n += 1;
+            written.insert(name);
         }
     }
-    Ok(n)
+    let mut removed = 0;
+    if clean {
+        for p in crate::export::frame_files(dir) {
+            let name = p.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+            if !written.contains(&name) && std::fs::remove_file(&p).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    Ok((written.len(), removed))
 }
 
 pub fn load_settings_file(path: &Path) -> Result<Value, String> {

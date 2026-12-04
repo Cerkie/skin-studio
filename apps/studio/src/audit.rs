@@ -140,6 +140,9 @@ mod tests {
         let ctx = egui::Context::default();
         crate::theme::install(&ctx);
         let mut st = Studio::new(ctx.clone());
+        // someone who has used it before: the welcome card read, the motion editor open
+        st.cfg.welcomed = true;
+        st.motion.open = true;
         st.status.clear();
         st.settings = engine::presets::default_settings();
         (ctx, st)
@@ -180,7 +183,7 @@ mod tests {
         let sv = session();
         let mut all = vec![];
         for size in sizes() {
-            for tab in [Tab::Animation, Tab::Timing, Tab::Look, Tab::Preview, Tab::Export] {
+            for tab in [Tab::Animation, Tab::Timing, Tab::Look, Tab::Preview] {
                 st.tab = tab;
                 st.mode = Mode::Followpoints;
                 for (curves, lane) in [(true, 0usize), (false, 0), (true, 7), (true, 5)] {
@@ -220,7 +223,7 @@ mod tests {
         let sv = session();
         let mut all = vec![];
         for size in sizes() {
-            for tab in [Tab::Animation, Tab::Timing, Tab::Look, Tab::Preview, Tab::Export] {
+            for tab in [Tab::Animation, Tab::Timing, Tab::Look, Tab::Preview] {
                 st.tab = tab;
                 st.mode = Mode::Followpoints;
                 let (shapes, screen) = frame(&ctx, &mut st, size, &sv);
@@ -231,8 +234,9 @@ mod tests {
         assert!(lines.is_empty(), "{} problems:\n{}", lines.len(), lines.join("\n"));
     }
 
-    fn skin_folder() -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("ss-audit-{}", std::process::id()));
+    /// A skin folder of its own for each test (`name`), so tests running at once do not empty each other's.
+    fn skin_folder(name: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("ss-audit-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         for (i, name) in ["hitcircle", "cursor@2x", "a-really-long-picture-name-that-is-longer-than-the-list-is-wide@2x", "sliderb", "default-0"].iter().enumerate() {
@@ -249,7 +253,7 @@ mod tests {
     fn nothing_overlaps_or_is_cut_in_the_skin_editor() {
         use crate::skin_editor::SkinPage;
         let (ctx, mut st) = studio();
-        let d = skin_folder();
+        let d = skin_folder("editor");
         st.mode = Mode::Skin;
         let sv = session();
         let mut all = vec![];
@@ -264,7 +268,7 @@ mod tests {
             let pic = d.join("a-really-long-picture-name-that-is-longer-than-the-list-is-wide@2x.png");
             st.skin_ed.open_picture(&pic, None).unwrap();
             let (cw, ch) = st.skin_ed.out_dims();
-            for (name, op) in crate::skin_editor::add_menu_items(cw, ch) {
+            for (name, op) in crate::skin_editor::add_menu_items(cw, ch, true) {
                 st.skin_ed.ops = vec![op];
                 st.skin_ed.page = SkinPage::Edits;
                 let (shapes, screen) = frame(&ctx, &mut st, size, &sv);
@@ -296,6 +300,7 @@ mod tests {
                         suggested_ops: vec![engine::edit::Op::Invert],
                     },
                 ],
+                notes: vec![engine::scan::SkinNote { file: Some("a-really-long-picture-name-that-is-longer-than-the-list-is-wide@2x.png".into()), severity: 0.5, text: "The @2x (2880 x 1360) is not twice the size of its 1x (1000 x 700): the two look different in game.".into() }],
             });
             for page in [SkinPage::Pictures, SkinPage::Create, SkinPage::Scan, SkinPage::Ini, SkinPage::Output] {
                 st.skin_ed.page = page;
@@ -311,5 +316,64 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         let lines = unique(all);
         assert!(lines.is_empty(), "{} problems:\n{}", lines.len(), lines.join("\n"));
+    }
+
+    /// The x in the Skin list closes the skin (it once closed the whole application: the list of the closed skin was still being
+    /// drawn under it).
+    #[test]
+    fn the_skin_lists_close_button_closes_the_skin() {
+        let (ctx, mut st) = studio();
+        let d = skin_folder("close");
+        st.mode = Mode::Skin;
+        st.skins = vec![("Audit skin".into(), d.to_string_lossy().to_string())];
+        st.skin_ed.open_skin(&d).unwrap();
+        let (sv, size) = (session(), Vec2::new(1280.0, 720.0));
+        let (shapes, screen) = frame(&ctx, &mut st, size, &sv);
+        // the x: two strokes 9 points long that cross
+        let mut segs = vec![];
+        fn walk(s: &Shape, out: &mut Vec<[Pos2; 2]>) {
+            match s {
+                Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                Shape::LineSegment { points, .. } => out.push(*points),
+                _ => {}
+            }
+        }
+        shapes.iter().for_each(|c| walk(&c.shape, &mut segs));
+        let mid = |a: &[Pos2; 2]| a[0] + (a[1] - a[0]) * 0.5;
+        // (in the page, right of the rail: the icon of Create in the rail is made of strokes too)
+        let x = segs.iter().filter(|a| mid(a).x > 300.0 && (a[1] - a[0]).x.abs() == 9.0 && (a[1] - a[0]).y.abs() == 9.0).find(|a| segs.iter().any(|b| b != *a && mid(b) == mid(a))).map(mid).expect("the close button is drawn");
+        let input = |events: Vec<egui::Event>| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(screen);
+            raw.events = events;
+            raw
+        };
+        let press = |pressed| egui::Event::PointerButton { pos: x, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        for events in [vec![egui::Event::PointerMoved(x)], vec![press(true)], vec![press(false)], vec![], vec![]] {
+            let mut out = UiOut::default();
+            let _ = ctx.run_ui(input(events), |ui| ui::draw(ui, &mut st, &sv, &mut out));
+        }
+        assert!(st.skin_ed.dir.is_none() && st.skin_ed.files.is_empty());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The blur behind a window over everything fades in as the window does, and starts again when the window opens again.
+    #[test]
+    fn the_blur_fades_in_with_the_window() {
+        let ctx = egui::Context::default();
+        let amount_at = |t: f64| {
+            let raw = egui::RawInput { time: Some(t), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 600.0))), ..Default::default() };
+            let full = ctx.run_ui(raw, |ui| ui::blur_behind(ui.ctx()));
+            full.shapes.iter().find_map(|c| match &c.shape {
+                Shape::Rect(r) if r.rect == ui::BLUR_MARK => Some(r.fill.r()),
+                _ => None,
+            })
+        };
+        let fade = ctx.global_style().animation_time as f64;
+        let a: Vec<u8> = (0..6).map(|i| amount_at(i as f64 * fade / 4.0).unwrap()).collect();
+        assert!(a[0] < 80 && a.windows(2).all(|w| w[1] >= w[0]) && a[4] == 255 && a[5] == 255, "{a:?}");
+        // a frame without the window, then it opens again: from the start
+        let _ = ctx.run_ui(egui::RawInput { time: Some(10.0), ..Default::default() }, |_| {});
+        assert!(amount_at(10.01).unwrap() < 80);
     }
 }

@@ -51,6 +51,121 @@ pub struct ScanReport {
     pub total_files: usize,
     pub skipped_blank: usize,
     pub flagged: Vec<ScanItem>,
+    /// Problems of the skin as a whole (skin.ini, pairs, sizes, animations).
+    pub notes: Vec<SkinNote>,
+}
+
+/// A problem of the skin as a whole, not of what one picture looks like.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkinNote {
+    /// The file (or element) it is about, if one.
+    pub file: Option<String>,
+    /// 0 (for information) to 1 (broken).
+    pub severity: f32,
+    pub text: String,
+}
+
+/// The size of a PNG from its header, without decoding it.
+fn png_size(path: &Path) -> Option<(u32, u32)> {
+    let f = std::fs::File::open(path).ok()?;
+    let r = png::Decoder::new(std::io::BufReader::new(f)).read_info().ok()?;
+    let info = r.info();
+    Some((info.width, info.height))
+}
+
+/// Checks of the skin as a whole: skin.ini and its Version, each element's 1x and @2x (one missing, or not twice the size), empty and
+/// oversized files, and animations whose frames differ in size. `files`: the PNGs, as (name relative to `dir`, path).
+pub fn skin_checks(dir: &Path, files: &[(String, PathBuf)]) -> Vec<SkinNote> {
+    let mut notes = Vec::new();
+    let note = |file: Option<String>, severity: f32, text: String| SkinNote { file, severity, text };
+    match std::fs::read_to_string(dir.join("skin.ini")) {
+        Err(_) => notes.push(note(Some("skin.ini".into()), 0.6, "There is no skin.ini: osu! uses the default colors and settings and treats the skin as version 1.0, its oldest behavior.".into())),
+        Ok(text) => {
+            let version = text.lines().map(str::trim).find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                (k.trim().eq_ignore_ascii_case("version")).then(|| v.trim().to_string())
+            });
+            match version {
+                None => notes.push(note(Some("skin.ini".into()), 0.3, "skin.ini has no Version: osu! treats the skin as the newest version.".into())),
+                Some(v) if !v.eq_ignore_ascii_case("latest") && v.parse::<f32>().is_err() => {
+                    notes.push(note(Some("skin.ini".into()), 0.5, format!("skin.ini has Version: {v}, which osu! does not know (a number like 2.7, or latest).")))
+                }
+                Some(v) if v.parse::<f32>().is_ok_and(|x| x < 2.0) => {
+                    notes.push(note(Some("skin.ini".into()), 0.2, format!("skin.ini has Version: {v}: osu! keeps that version's older behavior (the reverse arrow wobbles, for one).")))
+                }
+                _ => {}
+            }
+        }
+    }
+    // every picture by element, resolution and frame
+    struct Pic {
+        name: String,
+        size: Option<(u32, u32)>,
+        bytes: u64,
+    }
+    let pics: Vec<(String, Option<u32>, bool, Pic)> = files
+        .par_iter()
+        .map(|(name, path)| {
+            let stem = name.rsplit_once('.').map(|(s, _)| s).unwrap_or(name);
+            let (base, frame, hd) = crate::elements::split_name(stem);
+            let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+            (base, frame, hd, Pic { name: name.clone(), size: png_size(path), bytes })
+        })
+        .collect();
+    let mut by_key: HashMap<(String, Option<u32>, bool), &Pic> = HashMap::new();
+    for (base, frame, hd, pic) in &pics {
+        by_key.insert((base.clone(), *frame, *hd), pic);
+        match pic.size {
+            None => notes.push(note(Some(pic.name.clone()), 1.0, "This file is empty or not a PNG that can be read: osu! skips it.".into())),
+            Some((w, h)) if w > 4096 || h > 4096 => notes.push(note(Some(pic.name.clone()), 0.6, format!("{w} x {h} is very large: it costs memory and loading time and can be cut down in osu!."))),
+            _ if pic.bytes > 8 << 20 => notes.push(note(Some(pic.name.clone()), 0.4, format!("The file is {} MB: it slows down loading the skin.", pic.bytes >> 20))),
+            _ => {}
+        }
+    }
+    let blank = |p: &Pic| p.size.is_some_and(|(w, h)| w <= 2 && h <= 2);
+    let mut checked: Vec<&(String, Option<u32>, bool, Pic)> = pics.iter().collect();
+    checked.sort_by(|a, b| a.3.name.cmp(&b.3.name));
+    for (base, frame, hd, pic) in checked {
+        if blank(pic) || pic.size.is_none() {
+            continue;
+        }
+        let other = by_key.get(&(base.clone(), *frame, !*hd)).copied();
+        let known = crate::elements::find(base).is_some();
+        match (other, *hd) {
+            (None, false) if known => notes.push(note(Some(pic.name.clone()), 0.25, "There is no @2x of this one: it looks soft at high resolutions.".into())),
+            (Some(o), true) if !blank(o) => {
+                if let (Some((w2, h2)), Some((w1, h1))) = (pic.size, o.size) {
+                    if w2.abs_diff(w1 * 2) > 2 || h2.abs_diff(h1 * 2) > 2 {
+                        notes.push(note(Some(pic.name.clone()), 0.5, format!("The @2x ({w2} x {h2}) is not twice the size of its 1x ({w1} x {h1}): the two look different in game.")));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // animations: frames of one element should all be the same size (they are drawn by their middle, a different size jumps)
+    type Frames = Vec<(u32, (u32, u32))>;
+    let mut anims: HashMap<(String, bool), Frames> = HashMap::new();
+    for (base, frame, hd, pic) in &pics {
+        if let (Some(f), Some(s)) = (frame, pic.size) {
+            anims.entry((base.clone(), *hd)).or_default().push((*f, s));
+        }
+    }
+    let mut anim_notes: Vec<SkinNote> = anims
+        .into_iter()
+        .filter_map(|((base, hd), mut frames)| {
+            frames.sort();
+            let first = frames[0].1;
+            let odd: Vec<u32> = frames.iter().filter(|(_, s)| *s != first && !(s.0 <= 2 && s.1 <= 2)).map(|(f, _)| *f).collect();
+            (!odd.is_empty()).then(|| {
+                let list = odd.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(", ");
+                note(Some(format!("{base}{}", if hd { "@2x" } else { "" })), 0.4, format!("Frames {list} are not the size of frame {} ({} x {}): the animation jumps.", frames[0].0, first.0, first.1))
+            })
+        })
+        .collect();
+    anim_notes.sort_by(|a, b| a.file.cmp(&b.file));
+    notes.extend(anim_notes);
+    notes
 }
 
 /// Scan every PNG in `dir` (and one level of subfolders, skipping hidden folders like `.skin-studio-backup`).
@@ -123,7 +238,8 @@ pub fn scan_skin(dir: &Path) -> ScanReport {
         let sb = b.issues.iter().map(|i| i.severity).fold(0.0f32, f32::max);
         sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.name.cmp(&b.name))
     });
-    ScanReport { total_files, skipped_blank, flagged }
+    let notes = skin_checks(dir, &files);
+    ScanReport { total_files, skipped_blank, flagged, notes }
 }
 
 /// Analyze a single loaded image (plus optional `@2x` partner) and return `Some(ScanItem)` if any issues are spotted.
@@ -637,24 +753,23 @@ fn build_suggested_ops((w, h): (usize, usize), issues: &[Issue]) -> Vec<Op> {
             IssueKind::Aliasing => {
                 ops.push(Op::AntiAlias(AntiAlias::default()));
             }
-            IssueKind::Banding { dark, avg_plateau, avg_step } => {
-                // Scale radius & threshold gently to the measured plateau width and asset size so small elements are never smeared.
-                let max_r = (min_dim * 0.25).clamp(12.0, 36.0);
-                let radius = (avg_plateau * 2.5).round().clamp(12.0, max_r);
-                let threshold = (avg_step * 1.6 + 1.5).clamp(3.0, 7.0);
+            IssueKind::Banding { avg_plateau, avg_step, .. } => {
+                // rebuild the gradient: bands up to four times the average width, steps a little above the measured ones
+                let radius = (avg_plateau * 2.0).round().clamp(16.0, (min_dim * 0.5).max(16.0));
+                let threshold = (avg_step.ceil() + 1.0).clamp(2.0, 6.0);
                 ops.push(Op::Deband {
                     radius,
-                    threshold: (threshold * 2.0).round() * 0.5,
-                    iterations: if iss.severity > 0.75 { 3 } else { 2 },
-                    grain: 0.35,
-                    kind: Grain::Gaussian,
+                    threshold,
+                    iterations: 2,
+                    // no grain: the dither of the saved file hides what is left (as a new Deband edit has it)
+                    grain: 0.0,
+                    grain_size: 1.0,
+                    kind: Grain::None,
                     mono: true,
                     room: false,
-                    luma: LumaScale { scaling: if dark { 2.0 } else { 0.0 }, by_average: false },
-                    limit: 3.5,
+                    luma: LumaScale::off(),
+                    limit: 0.0,
                     elast: 3.0,
-                    narrowing: true,
-                    prefilter: 0.0,
                     protect: Mask { invert: true, ..Mask::off() },
                     adv: edit::Advanced::default(),
                     target: Target::Both,
@@ -682,6 +797,30 @@ mod tests {
             *p = [0.5, 0.5, 0.5, 1.0];
         }
         assert!(analyze_image(Path::new("clean.png"), "clean.png", &im, None).is_none());
+    }
+
+    #[test]
+    fn the_skin_checks_find_pairs_sizes_frames_and_skin_ini() {
+        let dir = std::env::temp_dir().join(format!("ss-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let put = |name: &str, w: usize, h: usize| edit::save_png(&dir.join(name), &Img::new(w, h)).unwrap();
+        put("hitcircle.png", 64, 64);
+        put("hitcircle@2x.png", 100, 100);
+        put("approachcircle.png", 64, 64);
+        put("followpoint-0.png", 32, 32);
+        put("followpoint-1.png", 40, 32);
+        std::fs::write(dir.join("broken.png"), b"").unwrap();
+        std::fs::write(dir.join("skin.ini"), "[General]\nName: t\nVersion: soon\n").unwrap();
+        let files: Vec<(String, PathBuf)> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".png")).map(|e| (e.file_name().to_string_lossy().to_string(), e.path())).collect();
+        let notes = skin_checks(&dir, &files);
+        let about = |f: &str| notes.iter().filter(|n| n.file.as_deref() == Some(f)).map(|n| n.text.clone()).collect::<Vec<_>>();
+        assert!(about("hitcircle@2x.png").iter().any(|t| t.contains("not twice the size")), "{notes:?}");
+        assert!(about("approachcircle.png").iter().any(|t| t.contains("no @2x")));
+        assert!(about("followpoint").iter().any(|t| t.contains("Frames 1")));
+        assert!(about("broken.png").iter().any(|t| t.contains("empty")));
+        assert!(about("skin.ini").iter().any(|t| t.contains("does not know")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

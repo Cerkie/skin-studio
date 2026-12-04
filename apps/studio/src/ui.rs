@@ -9,6 +9,32 @@ use crate::studio::{Mode, PickKind, Studio, Tab, TABS};
 use crate::theme::{self as th, pal::*, Kind};
 
 pub const PANEL_W: f32 = 470.0;
+
+/// A rectangle nothing else draws: where it is in the frame's shapes, the window over everything starts, and app.rs blurs what is
+/// drawn before it. The red of its (transparent) colour is how far the blur has faded in, 0 to 255.
+pub const BLUR_MARK: Rect = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(0.5, 0.25));
+
+/// Blurs (and so quiets) the whole application behind a window that is over everything this frame: the mark sits on top of the
+/// panels (in the middle layers, which nothing else uses) and under the window (in the foreground). The blur fades in as the window
+/// does (egui fades a new area in over `animation_time`, quadratic out).
+pub fn blur_behind(ctx: &egui::Context) {
+    let key = egui::Id::NULL.with("blur-behind-since");
+    let (frame, now) = (ctx.cumulative_frame_nr(), ctx.input(|i| i.time));
+    // (since when it has been asked for in every frame; it starts again after a frame without)
+    let since = ctx.data_mut(|d| {
+        let (last, since) = d.get_temp::<(u64, f64)>(key).unwrap_or((u64::MAX, now));
+        let since = if last == frame || last.wrapping_add(1) == frame { since } else { now };
+        d.insert_temp(key, (frame, since));
+        since
+    });
+    let age = (now - since) as f32 + ctx.input(|i| i.predicted_dt) * 0.5;
+    let t = egui::emath::easing::quadratic_out((age / ctx.global_style().animation_time.max(1e-3)).clamp(0.0, 1.0));
+    if t < 1.0 {
+        ctx.request_repaint();
+    }
+    let amount = Color32::from_rgba_premultiplied((t * 255.0).round() as u8, 0, 0, 0);
+    ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::NULL.with("blur-behind"))).rect_filled(BLUR_MARK, 0.0, amount);
+}
 const SIDEBAR_W: f32 = 152.0;
 
 /// What the session looks like right now.
@@ -33,6 +59,7 @@ pub struct UiOut {
     pub volume: Option<f32>,
     pub offset: Option<f32>,
     pub cursor: Option<f32>,
+    pub cursor_visible: Option<bool>,
     pub hit_lighting: Option<bool>,
     pub snaking: Option<(bool, bool)>,
     pub hidden: Option<bool>,
@@ -70,7 +97,7 @@ fn mini_slider(ui: &mut Ui, id: &str, area: Rect, f: &mut f32, tip: impl Fn(f32)
             changed = true;
         }
     }
-    let x = th::mini_track(ui, id, area, *f, resp.hovered() || resp.dragged());
+    let x = th::mini_track(ui, id, area, *f, resp.hovered() || resp.dragged(), 0.06);
     if resp.dragged() {
         bubble(ui, Pos2::new(x, area.top() - 2.0), &tip(*f));
     }
@@ -109,6 +136,35 @@ fn toast(ui: &mut Ui, st: &mut Studio, view: Rect) -> bool {
     false
 }
 
+/// While the preview plays an element from the creator (`Studio::element_preview`): a card at the top of the view saying so, with the
+/// way back to the editor and the way out of it. `true` when it was clicked.
+fn element_preview_banner(ui: &mut Ui, st: &mut Studio, view: Rect) -> bool {
+    let Some((_, name)) = st.element_preview.clone() else { return false };
+    let text = format!("Playing with {name} from the element creator");
+    let f = FontId::new(14.0, th::semibold());
+    let tw = ui.painter().layout_no_wrap(text.clone(), f.clone(), CONTENT1).size().x;
+    let w = (tw + 32.0 + 2.0 * 128.0 + 8.0).min(view.width() - 24.0);
+    let rect = Rect::from_center_size(Pos2::new(view.center().x, view.top() + 44.0), Vec2::new(w, 44.0));
+    th::shadow(ui.painter(), rect, 10, 110);
+    ui.painter().rect_filled(rect, CornerRadius::same(10), Color32::from_rgba_unmultiplied(0x1c, 0x1a, 0x22, 240));
+    let shown = th::fit_text(ui.painter(), &text, &f, (w - 2.0 * 128.0 - 40.0).max(40.0));
+    ui.painter().text(Pos2::new(rect.left() + 16.0, rect.center().y), Align2::LEFT_CENTER, shown, f, CONTENT1);
+    let back_r = Rect::from_min_size(Pos2::new(rect.right() - 2.0 * 126.0 - 8.0, rect.top() + 7.0), Vec2::new(122.0, 30.0));
+    let stop_r = Rect::from_min_size(Pos2::new(rect.right() - 126.0 - 4.0, rect.top() + 7.0), Vec2::new(122.0, 30.0));
+    let mut hit = ui.interact(rect, ui.scope_id().with("el-prev"), Sense::click()).clicked();
+    if th::pill(ui, back_r, "el-prev-back", "Back to editor", false, true, "Back to the element creator (the preview keeps the element)") {
+        st.mode = crate::studio::Mode::Skin;
+        hit = true;
+    }
+    if th::pill(ui, stop_r, "el-prev-stop", "Stop", true, true, "Play the skin as it is again") {
+        st.element_preview = None;
+        st.load_session = true;
+        st.reroll_map = false;
+        hit = true;
+    }
+    hit
+}
+
 fn fmt_time(ms: f32) -> String {
     let s = (ms.max(0.0) / 1000.0) as u32;
     format!("{}:{:02}", s / 60, s % 60)
@@ -124,32 +180,24 @@ pub fn draw(root: &mut Ui, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
         ui.painter().line_segment([bar.left_bottom(), bar.right_bottom()], Stroke::new(1.0, Color32::from_white_alpha(10)));
         ui.horizontal_centered(|ui| {
             logo(ui, st);
-            ui.add_space(16.0);
-            ui.label(th::text("skin studio", 17.0, CONTENT1).family(th::bold()));
-            ui.add_space(18.0);
+            ui.add_space(14.0);
+            panel_toggle(ui, st);
+            ui.add_space(10.0);
             mode_switch(ui, st);
             ui.add_space(14.0);
             if st.mode == Mode::Skin {
                 crate::skin_editor::toolbar(ui, st, bar.right() - 16.0);
             } else {
-                if th::button(ui, "New", Kind::Ghost, true).on_hover_text("Start fresh with default settings").clicked() {
-                    st.new_settings();
-                }
-                if th::button(ui, "Open", Kind::Ghost, true).on_hover_text("Open a saved settings file").clicked() {
-                    st.pick(PickKind::OpenSettings);
-                }
-                if th::button(ui, "Save", Kind::Ghost, true).on_hover_text("Save settings (Ctrl+S)").clicked() {
-                    st.save();
-                }
-                if st.dirty {
-                    // unsaved changes
-                    let (d, resp) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
-                    resp.on_hover_text("Unsaved changes");
-                    ui.painter().circle_filled(d.center(), 3.5, Color32::from_rgb(0xff, 0xad, 0x4d));
-                }
+                file_menu(ui, st);
                 ui.add_space(10.0);
-                if th::button(ui, "Export images", Kind::Accent, true).on_hover_text("Export followpoint-N.png files to a folder").clicked() {
-                    st.export();
+                export_buttons(ui, st);
+                // left out when the window is too narrow for it (the first start shows the card anyway)
+                let guide_w = ui.painter().layout_no_wrap("Guide".to_string(), FontId::new(15.0, th::semibold()), CONTENT1).size().x + 28.0 + 6.0;
+                if bar.right() - 16.0 - ui.cursor().left() >= guide_w {
+                    ui.add_space(6.0);
+                    if th::button(ui, "Guide", Kind::Ghost, true).on_hover_text("What is what, and where to start").clicked() {
+                        st.show_guide = !st.show_guide;
+                    }
                 }
             }
             // the path (or what is being edited) in what is left of the bar, cut at its start so that its end is the part that shows, and
@@ -159,11 +207,11 @@ pub fn draw(root: &mut Ui, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
             } else if let Some(p) = &st.path {
                 p.to_string_lossy().to_string()
             } else {
-                "Unsaved settings".to_string()
+                String::new()
             };
             let left = ui.cursor().left() + 16.0;
             let room = bar.right() - 16.0 - left;
-            if room > 80.0 {
+            if room > 80.0 && !msg.is_empty() {
                 let font = FontId::new(13.0, th::light());
                 let shown = th::fit_text_start(ui.painter(), &msg, &font, room);
                 ui.painter().text(Pos2::new(bar.right() - 16.0, bar.center().y), Align2::RIGHT_CENTER, shown, font, LIGHT3);
@@ -173,15 +221,22 @@ pub fn draw(root: &mut Ui, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
 
     // the skin editor has the rest of the window to itself: no gameplay, no motion editor
     if st.mode == Mode::Skin {
+        // (the tour is about the Followpoints half; going to the skin editor ends it)
+        st.tour = None;
         crate::skin_editor::draw(root, st);
+        crate::export::window(root, st);
         let mut r = root.max_rect();
         r.max.y = (r.max.y - 30.0).max(r.min.y);
         toast(root, st, r);
         return;
     }
 
-    // ---- settings overlay
-    egui::Panel::left("settings").exact_size(PANEL_W).resizable(false).frame(egui::Frame::new().fill(BACKGROUND4).inner_margin(egui::Margin::ZERO)).show(root, |ui| {
+    // ---- settings overlay (folded away with the button next to the name in the toolbar)
+    // it slides in and out with the button next to the name in the toolbar
+    let mut panel_open = st.cfg.panel_open;
+    let restore = th::slide_time(root.ctx(), 0.22);
+    egui::Panel::left("settings").exact_size(PANEL_W).resizable(false).frame(egui::Frame::new().fill(BACKGROUND4).inner_margin(egui::Margin::ZERO)).show_collapsible(root, &mut panel_open, |ui| {
+        restore();
         let full = ui.max_rect();
         let side = Rect::from_min_max(full.min, Pos2::new(full.left() + SIDEBAR_W, full.bottom()));
         let body = Rect::from_min_max(Pos2::new(full.left() + SIDEBAR_W, full.top()), full.max);
@@ -195,16 +250,29 @@ pub fn draw(root: &mut Ui, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
         ui.scope_builder(egui::UiBuilder::new().max_rect(side), |ui| {
             ui.add_space(10.0);
             for (tab, name) in TABS {
-                let icon = match tab { Tab::Animation => 0, Tab::Timing => 2, Tab::Look => 4, Tab::Preview => 6, Tab::Export => 9 };
+                let icon = match tab { Tab::Animation => 0, Tab::Timing => 2, Tab::Look => 4, Tab::Preview => 6 };
                 if th::sidebar_item(ui, name, icon, st.tab == tab && st.search.trim().is_empty()).clicked() {
                     st.tab = tab;
                     st.search.clear();
                 }
             }
         });
-        let search_rect = Rect::from_min_size(body.min, Vec2::new(body.width(), 56.0));
-        th::search_box(ui, search_rect, &mut st.search);
-        let body = Rect::from_min_max(Pos2::new(body.left(), body.top() + 56.0), body.max);
+        // the search box only while it is used (a button at the top right otherwise)
+        let searching = st.search_open || !st.search.trim().is_empty();
+        let full_body = body;
+        let body = if searching {
+            let search_rect = Rect::from_min_size(body.min, Vec2::new(body.width(), 56.0));
+            let resp = th::search_box(ui, search_rect, &mut st.search);
+            if st.search_focus {
+                resp.request_focus();
+                st.search_focus = false;
+            } else if !resp.has_focus() && st.search.trim().is_empty() {
+                st.search_open = false;
+            }
+            Rect::from_min_max(Pos2::new(body.left(), body.top() + 56.0), body.max)
+        } else {
+            body
+        };
         ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
             egui::ScrollArea::vertical().id_salt(("fp-tab", st.tab as u8, !st.search.trim().is_empty())).auto_shrink([false, false]).show(ui, |ui| {
                 ui.set_width(body.width());
@@ -213,18 +281,44 @@ pub fn draw(root: &mut Ui, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
                     search_results(ui, st);
                     return;
                 }
-                th::section_header(ui, TABS.iter().find(|(t, _)| *t == st.tab).map(|(_, n)| *n).unwrap_or(""));
+                let title = TABS.iter().find(|(t, _)| *t == st.tab).map(|(_, n)| *n).unwrap_or("");
+                let top = ui.cursor().min.y;
+                th::section_header(ui, title);
+                if st.tab == Tab::Timing {
+                    // a "?" after the title starts the Timing tour (the title is 30 points, light, 14 in, under 8 points of space)
+                    let tw = ui.painter().layout_no_wrap(title.to_string(), FontId::new(30.0, th::light()), CONTENT1).size().x;
+                    let c = Pos2::new(ui.max_rect().left() + 14.0 + tw + 20.0, top + 8.0 + 19.0);
+                    crate::tour::help_button(ui, Rect::from_center_size(c, Vec2::splat(22.0)), st, crate::tour::Which::Timing, "What each Timing setting does (a short tour)");
+                }
                 match st.tab {
                     Tab::Animation => tab_animation(ui, st),
                     Tab::Timing => tab_timing(ui, st),
                     Tab::Look => tab_look(ui, st),
                     Tab::Preview => tab_preview(ui, st, out),
-                    Tab::Export => tab_export(ui, st),
                 }
                 ui.add_space(40.0);
             });
         });
+        if !searching {
+            let r = Rect::from_center_size(Pos2::new(full_body.right() - 32.0, full_body.top() + 30.0), Vec2::splat(36.0));
+            let resp = ui.interact(r, ui.scope_id().with("panel-search"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Search the settings");
+            let h = th::ease(ui, resp.id.with("h"), resp.hovered());
+            if h > 0.01 {
+                ui.painter().rect_filled(r, CornerRadius::same(6), Color32::from_white_alpha((h * 24.0) as u8));
+            }
+            let col = th::lerp_c(LIGHT1, CONTENT1, h);
+            let mc = r.center() + Vec2::new(-2.0, -2.0);
+            ui.painter().circle_stroke(mc, 6.5, Stroke::new(2.0, col));
+            ui.painter().line_segment([mc + Vec2::new(4.8, 4.8), mc + Vec2::new(9.5, 9.5)], Stroke::new(2.2, col));
+            if resp.clicked() {
+                st.search_open = true;
+                st.search_focus = true;
+            }
+        }
     });
+    crate::maps::window(root, st);
+    crate::export::window(root, st);
+    restore();
 
     // the transport lives in a bar under the view
     egui::Panel::bottom("transport_bar").exact_size(66.0).frame(egui::Frame::new().fill(BACKGROUND6).inner_margin(egui::Margin::ZERO)).show(root, |ui| {
@@ -243,8 +337,13 @@ pub fn draw(root: &mut Ui, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
         out.viewport = Some(rect);
         let clicked = ui.interact(rect, ui.scope_id().with("view"), Sense::click()).clicked();
         let (mods_clicked, mods_w) = gameplay_mods_chip(ui, rect, st, out);
+        let guiding = !st.cfg.welcomed || st.show_guide;
+        if guiding {
+            guide(ui, st);
+        }
         let toast_clicked = toast(ui, st, rect);
-        if clicked && !mods_clicked && !toast_clicked && sv.loaded && !popup_was_open && !egui::Popup::is_any_open(ui.ctx()) {
+        let banner_clicked = element_preview_banner(ui, st, rect);
+        if clicked && !guiding && !mods_clicked && !toast_clicked && !banner_clicked && sv.loaded && !popup_was_open && !egui::Popup::is_any_open(ui.ctx()) {
             out.toggle_play = true;
         }
         if st.loading {
@@ -267,11 +366,11 @@ pub fn draw(root: &mut Ui, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
             }
         }
     });
-
+    crate::tour::draw(root, st);
 }
 
-/// Top-right dropdown on the gameplay preview for HR/HD mod presets and custom CS/AR overrides.
-/// Returns `(interacted, chip_width)`.
+/// "Map" at the top right of the gameplay preview: what plays (a random map or a chosen one, from which library), the HR/HD mods and
+/// custom CS/AR. Returns `(interacted, chip_width)`.
 fn gameplay_mods_chip(ui: &mut Ui, view: Rect, st: &mut Studio, out: &mut UiOut) -> (bool, f32) {
     if view.width() < 220.0 || view.height() < 60.0 {
         return (false, 0.0);
@@ -282,12 +381,12 @@ fn gameplay_mods_chip(ui: &mut Ui, view: Rect, st: &mut Studio, out: &mut UiOut)
     if st.cfg.cs_override_on { parts.push(format!("CS {:.1}", st.cfg.cs_override)); }
     if st.cfg.ar_override_on { parts.push(format!("AR {:.1}", st.cfg.ar_override)); }
     let active = !parts.is_empty();
-    let label = if active { parts.join(" · ") } else { "Mods / Diff".to_string() };
+    let label = if active { format!("Map · {}", parts.join(" · ")) } else { "Map".to_string() };
     let font = FontId::new(13.0, th::semibold());
     let tw = ui.painter().layout_no_wrap(label.clone(), font.clone(), CONTENT1).size().x;
-    let w = (tw + 32.0).clamp(96.0, (view.width() - 32.0).max(96.0));
+    let w = (tw + 32.0).clamp(72.0, (view.width() - 32.0).max(72.0));
     let chip = Rect::from_min_size(Pos2::new(view.right() - 14.0 - w, view.top() + 10.0), Vec2::new(w, 28.0));
-    let resp = ui.interact(chip, ui.scope_id().with("gp-mods"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Preview mods (HR / HD) and custom CS / AR");
+    let resp = ui.interact(chip, ui.scope_id().with("gp-mods"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("The map that plays: another map, the mods (HR / HD) and custom CS / AR");
     let hov = th::ease(ui, resp.id.with("h"), resp.hovered());
     let bg = if active {
         th::lerp_c(COLOR3, th::lighten(COLOR3, 0.16), hov)
@@ -302,7 +401,51 @@ fn gameplay_mods_chip(ui: &mut Ui, view: Rect, st: &mut Studio, out: &mut UiOut)
     ui.painter().add(egui::Shape::line(vec![c + Vec2::new(-3.5, -2.0), c + Vec2::new(0.0, 2.0), c + Vec2::new(3.5, -2.0)], Stroke::new(1.6, CONTENT1)));
     egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).gap(6.0).show(|ui| {
         ui.set_width(300.0);
-        ui.add_space(4.0);
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        th::subsection_header(ui, "Map");
+        if th::button_wide(ui, "Play a random map  (F2)", Kind::Purple, true).on_hover_text(if st.cfg.library == "stable" { "From your osu!stable Songs folder" } else { "From osu!lazer (or the Songs folder when lazer is not found)" }).clicked() {
+            st.new_map();
+            ui.close();
+        }
+        if th::button_wide(ui, "Browse maps...", Kind::Dark, true).on_hover_text("Search the maps of osu!lazer or osu!stable and pick one").clicked() {
+            st.maps.show();
+            ui.close();
+        }
+        let (cr, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+        ui.painter().text(Pos2::new(cr.left() + 14.0, cr.center().y), Align2::LEFT_CENTER, "Random maps come from", FontId::new(13.5, th::light()), CONTENT2);
+        let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
+        let gap = 6.0;
+        let pw = (row.width() - 24.0 - gap * 2.0) / 3.0;
+        for (k, (key, label, tip)) in [("auto", "Automatic", "osu!lazer when it is installed, the osu!stable Songs folder otherwise"), ("lazer", "osu!lazer", "osu!lazer's library"), ("stable", "osu!stable", "The osu!stable Songs folder")].into_iter().enumerate() {
+            let r = Rect::from_min_size(Pos2::new(row.left() + 12.0 + k as f32 * (pw + gap), row.top()), Vec2::new(pw, 28.0));
+            if th::pill(ui, r, &format!("lib-{k}"), label, st.cfg.library == key, true, tip) && st.cfg.library != key {
+                st.cfg.library = key.to_string();
+                st.new_map();
+            }
+        }
+        ui.add_space(6.0);
+        if th::button_wide(ui, "Choose the Songs folder...", Kind::Dark, true).on_hover_text(if st.cfg.songs.is_empty() { "No Songs folder found yet".to_string() } else { st.cfg.songs.clone() }).clicked() {
+            st.pick(PickKind::Songs);
+            ui.close();
+        }
+        // a map's own skin is never drawn; its combo colours and slider border always are, these two are a choice
+        let (mut body, mut sounds) = (st.cfg.map_slider_body, st.cfg.map_hitsounds);
+        let c1 = th::switch_row(ui, "map_slider_body", "Map's slider body color", &mut body);
+        let c2 = th::switch_row(ui, "map_hitsounds", "Map's own hitsounds", &mut sounds);
+        if c1 || c2 {
+            st.cfg.map_slider_body = body;
+            st.cfg.map_hitsounds = sounds;
+            st.cfg.save();
+            st.load_session = true;
+            st.reroll_map = false;
+        }
+        let mut cursor = st.cfg.show_cursor;
+        if th::switch_row(ui, "show_cursor", "Show the cursor", &mut cursor) {
+            st.cfg.show_cursor = cursor;
+            st.cfg.save();
+            out.cursor_visible = Some(cursor);
+        }
+        th::subsection_header(ui, "Mods");
         let (row, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 30.0), Sense::hover());
         let gap = 6.0;
         let pw = (row.width() - 24.0 - gap * 2.0) / 3.0;
@@ -333,6 +476,7 @@ fn gameplay_mods_chip(ui: &mut Ui, view: Rect, st: &mut Studio, out: &mut UiOut)
             }
         }
         ui.add_space(4.0);
+        th::subsection_header(ui, "Difficulty");
         let mut cs_on = st.cfg.cs_override_on;
         if th::switch_row(ui, "cs_ov_on", "Custom circle size (CS)", &mut cs_on) {
             st.cfg.cs_override_on = cs_on;
@@ -374,6 +518,101 @@ fn gameplay_mods_chip(ui: &mut Ui, view: Rect, st: &mut Studio, out: &mut UiOut)
         ui.add_space(4.0);
     });
     (resp.clicked() || resp.hovered(), w)
+}
+
+/// The button that shows or folds away the panel on the left (in both halves of the application).
+fn panel_toggle(ui: &mut Ui, st: &mut Studio) {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if st.cfg.panel_open { "Hide the side panel (Ctrl+B)" } else { "Show the side panel (Ctrl+B)" });
+    let hov = th::ease(ui, resp.id.with("h"), resp.hovered());
+    if hov > 0.01 {
+        ui.painter().rect_filled(r, CornerRadius::same(8), Color32::from_white_alpha((hov * 22.0) as u8));
+    }
+    let col = th::lerp_c(LIGHT1, CONTENT1, hov);
+    let icon = Rect::from_center_size(r.center(), Vec2::new(18.0, 14.0));
+    ui.painter().rect_stroke(icon, CornerRadius::same(3), Stroke::new(1.5, col), egui::StrokeKind::Inside);
+    // the panel inside the icon fills in and empties with the real one
+    let open = th::ease(ui, resp.id.with("open"), st.cfg.panel_open);
+    let strip = Rect::from_min_size(icon.min, Vec2::new(6.5, icon.height()));
+    ui.painter().line_segment([Pos2::new(strip.right(), icon.top()), Pos2::new(strip.right(), icon.bottom())], Stroke::new(1.5, col));
+    if open > 0.01 {
+        let filled = Rect::from_min_size(strip.min, Vec2::new(strip.width() * open, strip.height()));
+        ui.painter().rect_filled(filled, CornerRadius { nw: 3, sw: 3, ne: 0, se: 0 }, col.gamma_multiply(open));
+    }
+    let key = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B));
+    if resp.clicked() || key {
+        st.cfg.panel_open = !st.cfg.panel_open;
+        st.cfg.save();
+    }
+}
+
+/// The welcome card over the gameplay view: what the application makes and the few steps to it, in plain words. It shows on the first
+/// start and from the Guide button.
+fn guide(ui: &mut Ui, st: &mut Studio) {
+    let screen = ui.ctx().content_rect();
+    if screen.width() < 360.0 || screen.height() < 300.0 {
+        return;
+    }
+    let steps: [(&str, &str); 3] = [
+        ("Pick an effect", "In Animation, on the left."),
+        ("Fine-tune it", "Timing, Look, and the Motion keyframes below."),
+        ("Export", "Export images, at the top."),
+    ];
+    let w = (screen.width() - 48.0).min(460.0);
+    let mut close = false;
+    blur_behind(ui.ctx());
+    // a modal in the middle of the window: nothing behind it can be clicked; the dimming is the blur's (blur.rs)
+    let resp = egui::Modal::new(ui.scope_id().with("welcome-guide")).frame(egui::Frame::NONE).backdrop_color(Color32::TRANSPARENT).show(ui.ctx(), |ui| {
+        egui::Frame::new().fill(BACKGROUND4).stroke(Stroke::new(1.0, Color32::from_white_alpha(24))).corner_radius(CornerRadius::same(12)).inner_margin(egui::Margin::same(22)).show(ui, |ui| {
+            ui.set_width(w - 44.0);
+            ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+            ui.label(th::text("Welcome to Skin Studio", 24.0, CONTENT1).family(th::semibold()));
+            ui.add_space(8.0);
+            ui.add(egui::Label::new(th::text("Animate your followpoints and watch them on a real map.", 14.5, CONTENT2)).wrap());
+            ui.add_space(16.0);
+            for (n, (title, body)) in steps.iter().enumerate() {
+                ui.horizontal_top(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(26.0, 26.0), Sense::hover());
+                    ui.painter().circle_filled(r.center(), 13.0, COLOR3);
+                    ui.painter().text(r.center(), Align2::CENTER_CENTER, (n + 1).to_string(), FontId::new(14.0, th::semibold()), CONTENT1);
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| {
+                        ui.label(th::text(*title, 15.5, CONTENT1).family(th::semibold()));
+                        ui.add_space(2.0);
+                        ui.add(egui::Label::new(th::text(*body, 13.5, LIGHT1)).wrap());
+                    });
+                });
+                ui.add_space(12.0);
+            }
+            ui.add_space(4.0);
+            let mut tour = None;
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 10.0);
+                close = th::button_fixed(ui, 130.0, "Get started", Kind::Purple, true).clicked();
+                if th::button_fixed(ui, 124.0, "Timing tour", Kind::Dark, true).on_hover_text("What each Timing setting does").clicked() {
+                    tour = Some(crate::tour::Which::Timing);
+                }
+                if th::button_fixed(ui, 124.0, "Motion tour", Kind::Dark, true).on_hover_text("How the keyframe editor works").clicked() {
+                    tour = Some(crate::tour::Which::Motion);
+                }
+            });
+            if let Some(w) = tour {
+                crate::tour::start(st, w);
+                close = true;
+            }
+            ui.add_space(10.0);
+            ui.add(egui::Label::new(th::text("yes this window exists because i suck at making intuitive ui/ux", 13.0, LIGHT3)).wrap());
+        });
+    });
+    // a click outside closes it, except on the very first start, when it has to be read and closed with its button (or Escape)
+    let outside = resp.backdrop_response.clicked() && st.cfg.welcomed;
+    if close || outside || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+        st.show_guide = false;
+        if !st.cfg.welcomed {
+            st.cfg.welcomed = true;
+            st.cfg.save();
+        }
+    }
 }
 
 /// Followpoints or Skin editor: the two halves of the application, as two tabs in the toolbar.
@@ -484,7 +723,7 @@ fn logo(ui: &mut Ui, st: &mut Studio) {
 
 fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
     let loaded = sv.loaded;
-    // play, a new map and the speed: the same size, the same gap
+    // play and the speed: the same size, the same gap
     let (bw, bh, bgap) = (44.0, 36.0, 8.0);
     let btn = Rect::from_min_size(Pos2::new(r.left() + 14.0, r.center().y - bh / 2.0), Vec2::new(bw, bh));
     let mut bresp = ui.interact(btn, ui.scope_id().with("play"), Sense::click());
@@ -505,28 +744,8 @@ fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView, out: &mut 
     if loaded && bresp.clicked() {
         out.toggle_play = true;
     }
-    // a new random map, next to play (the die)
-    let nm = Rect::from_min_size(Pos2::new(btn.right() + bgap, btn.top()), Vec2::new(bw, bh));
-    let mut nresp = ui.interact(nm, ui.scope_id().with("newmap"), Sense::click());
-    if loaded {
-        nresp = nresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Play a different random map");
-    }
-    let nhov = th::ease(ui, nresp.id.with("h"), nresp.hovered() && loaded);
-    ui.painter().rect_filled(nm, CornerRadius::same(5), if !loaded { BACKGROUND4 } else { th::lerp_c(DARK2, DARK3, nhov) });
-    {
-        let c = nm.center();
-        let die_fg = if loaded { CONTENT1 } else { BACKGROUND1 };
-        let sq = Rect::from_center_size(c, Vec2::new(16.0, 16.0));
-        ui.painter().rect_stroke(sq, CornerRadius::same(3), Stroke::new(1.8, die_fg), egui::StrokeKind::Middle);
-        for (dx, dy) in [(-4.0, -4.0), (4.0, 4.0), (0.0, 0.0), (4.0, -4.0), (-4.0, 4.0)] {
-            ui.painter().circle_filled(c + Vec2::new(dx, dy), 1.6, die_fg);
-        }
-    }
-    if loaded && nresp.clicked() {
-        st.new_map();
-    }
     // playback speed: a chip that opens a slider
-    let sp = Rect::from_min_size(Pos2::new(nm.right() + bgap, btn.top()), Vec2::new(bw, bh));
+    let sp = Rect::from_min_size(Pos2::new(btn.right() + bgap, btn.top()), Vec2::new(bw, bh));
     let mut spresp = ui.interact(sp, ui.scope_id().with("speed"), Sense::click());
     if loaded {
         spresp = spresp.on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Playback speed");
@@ -614,7 +833,7 @@ fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView, out: &mut 
         }
     }
     let shown = if st.cfg.muted { 0.0 } else { st.cfg.volume };
-    let vx = th::mini_track(ui, "vol", vol, shown, vresp.hovered() || vresp.dragged());
+    let vx = th::mini_track(ui, "vol", vol, shown, vresp.hovered() || vresp.dragged(), 0.06);
     if vresp.dragged() {
         bubble(ui, Pos2::new(vx, vol.top() - 6.0), &format!("{:.0}%", shown * 100.0));
     }
@@ -625,7 +844,8 @@ fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView, out: &mut 
     }
     let resp = ui.interact(bar, ui.scope_id().with("seek"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let f = if sv.end > sv.start { ((sv.clock - sv.start) / (sv.end - sv.start)).clamp(0.0, 1.0) } else { 0.0 };
-    th::mini_track(ui, "seek", bar, f, resp.hovered() || resp.dragged());
+    // (a long bar: the fill reaches the end over its last 2 %, about as many pixels as the settings sliders' 6 %)
+    th::mini_track(ui, "seek", bar, f, resp.hovered() || resp.dragged(), 0.02);
     if resp.hovered() || resp.dragged() {
         if let Some(p) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.hover_pos())) {
             let hf = ((p.x - bar.left() - 6.0) / (bar.width() - 12.0).max(1.0)).clamp(0.0, 1.0);
@@ -764,12 +984,16 @@ pub(crate) fn anim_card(ctx: &egui::Context, ui: &mut Ui, st: &mut Studio, origi
         p.line_segment([c + Vec2::new(0.0, -5.0), c + Vec2::new(0.0, 5.0)], Stroke::new(2.0, col));
     }, &if next_up > k + 0.01 { format!("Show the animation larger ({}%)", (next_up * 100.0).round() as i32) } else { "Maximum zoom (800%)".to_string() }) {
         st.anim_zoom = next_up;
+        st.cfg.anim_zoom = next_up;
+        st.cfg.save();
     }
     ui.painter().text(Pos2::new(card.right() - 62.0, card.top() + CARD_HEADER * 0.5), Align2::CENTER_CENTER, format!("{}%", (k * 100.0).round() as i32), FontId::new(13.0, th::semibold()), LIGHT1);
     if btn(ui, "animsmaller", 102.0, next_dn < k - 0.01, &|p, c, col| {
         p.line_segment([c + Vec2::new(-5.0, 0.0), c + Vec2::new(5.0, 0.0)], Stroke::new(2.0, col));
     }, &if next_dn < k - 0.01 { format!("Show the animation smaller ({}%)", (next_dn * 100.0).round() as i32) } else { "Smallest zoom".to_string() }) {
         st.anim_zoom = next_dn;
+        st.cfg.anim_zoom = next_dn;
+        st.cfg.save();
     }
     // Snap preview box edges to exact physical pixels and draw the 1-physical-pixel border in screen space
     // so fractional zooms (150%, 75%) stay crisp and uniform and outline/shadow never clips the border.
@@ -793,7 +1017,7 @@ pub(crate) fn anim_card(ctx: &egui::Context, ui: &mut Ui, st: &mut Studio, origi
             st.anim_pos = f * loop_ms;
         }
     }
-    th::mini_track(ui, "animseek", bar, st.anim_pos / loop_ms, sresp.hovered() || sresp.dragged());
+    th::mini_track(ui, "animseek", bar, st.anim_pos / loop_ms, sresp.hovered() || sresp.dragged(), 0.06);
     if sresp.dragged() {
         let fx = bar.left() + 6.0 + (bar.width() - 12.0).max(1.0) * (st.anim_pos / loop_ms).clamp(0.0, 1.0);
         bubble(ui, Pos2::new(fx, bar.top() - 4.0), &format!("{} ms", st.anim_pos.round() as i32));
@@ -1113,17 +1337,17 @@ const SEARCHABLE: &[(Tab, &str)] = &[
     (Tab::Animation, "Seamless line"), (Tab::Animation, "Circle size CS"), (Tab::Animation, "Approach rate AR"), (Tab::Animation, "Soften"), (Tab::Animation, "Tightness"), (Tab::Animation, "Thickness"), (Tab::Animation, "Tile overlap"),
     (Tab::Timing, "Frame rate fps"), (Tab::Timing, "Speed"), (Tab::Timing, "Total duration"), (Tab::Timing, "Time shift"), (Tab::Timing, "Make the time shift the base"), (Tab::Timing, "Fit the speed to the window"), (Tab::Timing, "Appear after"), (Tab::Timing, "Disappear at"), (Tab::Timing, "Appear / disappear window"), (Tab::Timing, "Blank at the end"),
     (Tab::Timing, "Fade in"), (Tab::Timing, "Fade out"), (Tab::Timing, "Copies in a row"), (Tab::Timing, "Play forward and back"), (Tab::Timing, "Play once"),
-    (Tab::Timing, "Color keys tint"), (Tab::Timing, "Add a color"), (Tab::Look, "Outline"), (Tab::Look, "Outline color"), (Tab::Look, "Drop shadow"), (Tab::Look, "Shadow blur"), (Tab::Look, "Debanding"), (Tab::Look, "Grain dither"),
-    (Tab::Preview, "Interface size scale"), (Tab::Preview, "Skin"), (Tab::Preview, "Hit sounds"), (Tab::Preview, "Map"), (Tab::Preview, "Random maps lazer stable library"), (Tab::Preview, "Snaking sliders in out"), (Tab::Preview, "Hit lighting"), (Tab::Preview, "Sound"), (Tab::Preview, "Volume"), (Tab::Preview, "Music offset"), (Tab::Preview, "Playback speed"), (Tab::Preview, "Cursor size"),
-    (Tab::Export, "Export sizes 1x 2x"), (Tab::Export, "Export images"), (Tab::Export, "History saved versions"), (Tab::Export, "Import followpoint images"),
+    (Tab::Look, "Color keys tint"), (Tab::Look, "Add a color"), (Tab::Look, "Outline"), (Tab::Look, "Outline color"), (Tab::Look, "Drop shadow"), (Tab::Look, "Shadow blur"), (Tab::Look, "Debanding"), (Tab::Look, "Smooth a banded source image"),
+    (Tab::Preview, "Skin"), (Tab::Preview, "Hit sounds"), (Tab::Preview, "Snaking sliders in out"), (Tab::Preview, "Hit lighting"), (Tab::Preview, "Cursor size"), (Tab::Preview, "Sound"), (Tab::Preview, "Volume"), (Tab::Preview, "Music offset"), (Tab::Preview, "Interface size scale"),
 ];
 
 fn search_results(ui: &mut Ui, st: &mut Studio) {
-    let q = st.search.trim().to_lowercase().replace("color", "colour");
+    // (someone who types "colour" finds the colors too)
+    let q = st.search.trim().to_lowercase().replace("colour", "color");
     th::section_header(ui, "Search");
     let mut hits = 0;
     for (tab, label) in SEARCHABLE {
-        if !label.to_lowercase().replace("color", "colour").contains(&q) {
+        if !label.to_lowercase().contains(&q) {
             continue;
         }
         hits += 1;
@@ -1149,7 +1373,9 @@ fn search_results(ui: &mut Ui, st: &mut Studio) {
 }
 
 fn tab_animation(ui: &mut Ui, st: &mut Studio) {
-    th::note(ui, "Pick a ready-made animation to start from. Each one brings its own timing, and everything after it is yours to change.");
+    if !st.cfg.welcomed {
+        th::note(ui, "Pick a ready-made animation to start from. Each one brings its own timing, and everything after it is yours to change.");
+    }
     let list = presets::effect_names();
     if let Some(i) = th::dropdown_row(ui, "effect", "Start from an effect", "Choose an effect...", &list) {
         st.apply_effect(&list[i].clone());
@@ -1167,8 +1393,11 @@ fn tab_animation(ui: &mut Ui, st: &mut Studio) {
             st.pick(PickKind::CustomImage);
         }
     }
-    num(ui, st, "width", "Canvas width (px)");
-    num(ui, st, "height", "Canvas height (px)");
+    // the canvas follows the source picture; a custom image is where it is set by hand
+    if cur == "Custom image..." || fold(ui, "canvas", "Canvas size") {
+        num(ui, st, "width", "Canvas width (px)");
+        num(ui, st, "height", "Canvas height (px)");
+    }
     if st.is_seamless() {
         th::subsection_header(ui, "Seamless line");
         th::note(ui, "The live view uses the CS and AR of the map being played, so the line always joins up; these values are what gets exported.");
@@ -1182,20 +1411,29 @@ fn tab_animation(ui: &mut Ui, st: &mut Studio) {
     }
 }
 
+/// The rows drawn since `top` (12 points in from the left, 10 from the right, as the settings rows are), for the Timing tour.
+fn anchor_rows(ui: &Ui, name: &str, top: f32) {
+    let r = Rect::from_min_max(Pos2::new(ui.max_rect().left() + 12.0, top), Pos2::new(ui.max_rect().right() - 10.0, ui.cursor().min.y - th::ROW_GAP));
+    crate::tour::anchor_scrolled(ui, name, r);
+}
+
 fn tab_timing(ui: &mut Ui, st: &mut Studio) {
-    th::subsection_header(ui, "Playback");
+    th::subsection_header(ui, "Speed and length");
+    let top = ui.cursor().min.y;
     num(ui, st, "fps", "Frame rate (fps, at most 1000)");
-    num(ui, st, "speed", "Speed multiplier (1 = as designed)");
     duration_row(ui, st);
+    anchor_rows(ui, "t-speed", top);
+    let top = ui.cursor().min.y;
     num(ui, st, "shift", "Time shift (ms; - waits, + skips ahead)");
     {
         let shifted = engine::settings::Settings::from_json(&st.settings).shift.abs() >= 0.5;
-        if th::button_wide(ui, "Make the time shift the base", Kind::Dark, shifted).clicked() {
+        if th::button_wide(ui, "Make the time shift the base", Kind::Dark, shifted).on_hover_text("Writes the shift into the keyframes (the animation looks the same) and sets it back to 0; undo is in the Motion editor").clicked() {
             crate::motion::bake_shift(st);
         }
-        th::note(ui, "Moves the shift into the keyframes: the animation looks the same, and the shift is 0 from then on, so the animation you adapted is the new starting point (undo is in the motion editor).");
     }
-    if th::button_wide(ui, "Set speed to fit the window", Kind::Dark, true).clicked() {
+    anchor_rows(ui, "t-shift", top);
+    let top = ui.cursor().min.y;
+    if th::button_wide(ui, "Set speed to fit the window", Kind::Dark, true).on_hover_text("Makes the animation exactly as long as the time between Appear after and Disappear at").clicked() {
         // the whole animation between "Appear after" and "Disappear at"
         let s = engine::settings::Settings::from_json(&st.settings);
         let span = if s.clamp_mode { s.disappear } else { s.disappear - s.lead };
@@ -1204,37 +1442,40 @@ fn tab_timing(ui: &mut Ui, st: &mut Studio) {
         } else {
             let speed = format!("{:.3}", s.design_length() / span);
             st.set_field("speed", &speed);
-            st.bufs.remove("speed");
+            st.bufs.remove("total_duration");
         }
     }
+    anchor_rows(ui, "t-fit", top);
     th::subsection_header(ui, "Window");
+    let top = ui.cursor().min.y;
     for (id, l) in [("lead", "Appear after (ms)"), ("disappear", "Disappear at (ms, 0 = never)"), ("tail", "Blank at the end (ms)"), ("fade_in", "Fade in (ms)"), ("fade_out", "Fade out (ms)")] {
         num(ui, st, id, l);
     }
+    anchor_rows(ui, "t-window", top);
+    let top = ui.cursor().min.y;
     choice(ui, st, "window_mode", "Appear / disappear window", &["shift", "clamp"]);
+    anchor_rows(ui, "t-mode", top);
     th::subsection_header(ui, "Repeat");
+    let top = ui.cursor().min.y;
     num(ui, st, "copies", "Copies in a row");
     toggle(ui, st, "pingpong", "Play forward and back");
     toggle(ui, st, "no_loop", "Play once (pad to a point's life)");
-    // the tint changes over time like the rest of the motion (and has a lane in the motion editor)
-    th::subsection_header(ui, "Color");
-    tab_color(ui, st);
+    anchor_rows(ui, "t-repeat", top);
 }
 
-/// The animation's total length in ms. It is the designed length divided by the speed multiplier, so typing a length sets the
-/// speed multiplier that gives it.
+/// The length of the animation, which is how fast it plays: typed in milliseconds, with the speed that comes to (the `speed` setting,
+/// 1 = as designed) shown next to it.
 fn duration_row(ui: &mut Ui, st: &mut Studio) {
     let s = engine::settings::Settings::from_json(&st.settings);
     let cur = format!("{}", (s.real_length() * 10.0).round() / 10.0);
     let buf = st.bufs.entry("total_duration".to_string()).or_insert_with(|| cur.clone());
-    let resp = th::text_row(ui, "total_duration", "Total duration (ms)", buf);
+    let resp = th::text_row(ui, "total_duration", &format!("Total duration (ms)  ·  {:.2}x speed", s.speed), buf);
     let text = buf.clone();
     if resp.changed() {
         if let Ok(v) = text.trim().parse::<f32>() {
             if v > 0.0 {
                 let speed = format!("{:.4}", s.design_length() / v);
                 st.set_field("speed", &speed);
-                st.bufs.remove("speed");
             }
         }
     } else if !resp.has_focus() && text != cur {
@@ -1242,7 +1483,11 @@ fn duration_row(ui: &mut Ui, st: &mut Studio) {
     }
 }
 
+/// How the animation looks: its color (the tint and its color keys, which also have a lane in the motion editor), outline, shadow,
+/// and the debanding of its frames.
 fn tab_look(ui: &mut Ui, st: &mut Studio) {
+    th::subsection_header(ui, "Color");
+    tab_color(ui, st);
     tab_finish(ui, st);
 }
 
@@ -1364,40 +1609,14 @@ fn tab_finish(ui: &mut Ui, st: &mut Studio) {
         slider_field(ui, st, "shadow_opacity", "Opacity", 0.0, 1.0, (0.0, 1.0), 0.01, 100.0, |v| format!("{:.0}%", v * 100.0));
     }
     th::subsection_header(ui, "Debanding");
-    toggle(ui, st, "deband_on", "Remove banding and dither");
-    if st.settings["deband_on"].as_bool().unwrap_or(false) {
-        slider_field(ui, st, "deband_radius", "Radius", 2.0, 64.0, (1.0, 256.0), 1.0, 1.0, |v| format!("{:.0} px", v));
-        slider_field(ui, st, "deband_iter", "Passes", 1.0, 8.0, (1.0, 16.0), 1.0, 1.0, |v| format!("{:.0}", v));
-        slider_field(ui, st, "deband_thr_rgb", "Color threshold", 0.0, 48.0, (0.0, 255.0), 1.0, 1.0, |v| format!("{:.0}", v));
-        slider_field(ui, st, "deband_thr_a", "Alpha threshold", 0.0, 48.0, (0.0, 255.0), 1.0, 1.0, |v| format!("{:.0}", v));
-        slider_field(ui, st, "deband_grain", "Extra grain", 0.0, 24.0, (0.0, 128.0), 0.5, 1.0, |v| format!("{v:.1}"));
-    }
+    toggle(ui, st, "deband_on", "Smooth a banded source image");
+    th::note(ui, "Rebuilds the gradients of a custom image that was saved in 8 bits. The animation itself is always made without banding.");
 }
 
+/// How the gameplay preview looks and sounds: the skin and the hit sounds, the gameplay effects, the sound, and (for the whole
+/// window) the interface size. What plays (the map, the mods, CS and AR) is in the Map menu over the view, and the playback speed in
+/// the transport bar.
 fn tab_preview(ui: &mut Ui, st: &mut Studio, out: &mut UiOut) {
-    th::subsection_header(ui, "Interface");
-    {
-        // a slider from 50% to 200% in steps of 1%; the size changes when it is let go (the slider is part of the interface, so it
-        // would move under the pointer while it is dragged)
-        let shown = st.ui_pending.unwrap_or(st.ui_now);
-        let mut v = shown.clamp(0.5, 2.0);
-        let auto = st.cfg.ui_scale < 0.5 && st.ui_pending.is_none();
-        let text = if auto { format!("Auto ({}%)", (shown * 100.0).round() as i32) } else { format!("{}%", (shown * 100.0).round() as i32) };
-        if th::value_slider_def(ui, "ui_scale", "Interface size", &text, &mut v, (0.5, 2.0), (0.5, 2.0), 0.01, 100.0, Some(1.0)) {
-            st.ui_pending = Some(v);
-        }
-        if st.ui_pending.is_some() && !ui.input(|i| i.pointer.any_down()) {
-            if let Some(x) = st.ui_pending.take() {
-                st.cfg.ui_scale = x;
-                st.cfg.save();
-            }
-        }
-        if th::button_wide(ui, "Back to automatic", Kind::Dark, st.cfg.ui_scale >= 0.5).clicked() {
-            st.cfg.ui_scale = 0.0;
-            st.cfg.save();
-        }
-        th::note(ui, "A smaller interface leaves more room for the gameplay preview, for example in a full screen window. Ctrl + and Ctrl - change it from anywhere, Ctrl 0 goes back to automatic.");
-    }
     th::subsection_header(ui, "Skin");
     let names: Vec<String> = std::iter::once("Argon Pro".to_string()).chain(st.skins.iter().map(|(l, _)| l.clone())).collect();
     let cur = st.skin_label();
@@ -1412,6 +1631,7 @@ fn tab_preview(ui: &mut Ui, st: &mut Studio, out: &mut UiOut) {
     if th::button_wide(ui, "Browse for a skin folder...", Kind::Dark, true).clicked() {
         st.pick(PickKind::SkinFolder);
     }
+    th::subsection_header(ui, "Hit sounds");
     th::note(ui, &format!("Hit sounds come from: {}", if st.cfg.sound_skin.is_empty() { "the skin itself (Argon Pro has none of its own)".to_string() } else { crate::studio::label(&st.cfg.sound_skin) }));
     if th::button_wide(ui, "Choose a skin for hit sounds (.osk)...", Kind::Dark, true).clicked() {
         st.pick(PickKind::SoundSkin);
@@ -1419,25 +1639,7 @@ fn tab_preview(ui: &mut Ui, st: &mut Studio, out: &mut UiOut) {
     if th::button_wide(ui, "Choose a skin folder for hit sounds...", Kind::Dark, true).clicked() {
         st.pick(PickKind::SoundSkinFolder);
     }
-    th::subsection_header(ui, "Map");
-    let libs = ["Automatic (lazer if found)".to_string(), "osu!lazer".to_string(), "osu!stable (Songs folder)".to_string()];
-    let cur_lib = match st.cfg.library.as_str() { "lazer" => 1, "stable" => 2, _ => 0 };
-    if let Some(i) = th::dropdown_row(ui, "library", "Random maps come from", &libs[cur_lib], &libs) {
-        st.cfg.library = ["auto", "lazer", "stable"][i].to_string();
-        st.new_map();
-    }
-    let lazer = game::realm::lazer_dir();
-    th::note(ui, &if st.cfg.map != "random" { st.cfg.map.clone() } else if st.cfg.library != "stable" && lazer.is_some() { format!("A random map from osu!lazer ({})", lazer.unwrap().display()) } else { format!("A random map from {}", if st.cfg.songs.is_empty() { "your Songs folder".to_string() } else { st.cfg.songs.clone() }) });
-    if th::button_wide(ui, "Pick another random map", Kind::Purple, true).clicked() {
-        st.new_map();
-    }
-    if th::button_wide(ui, "Choose a .osu, .osz or .olz file...", Kind::Dark, true).clicked() {
-        st.pick(PickKind::Map);
-    }
-    if th::button_wide(ui, "Choose the Songs folder...", Kind::Dark, true).clicked() {
-        st.pick(PickKind::Songs);
-    }
-    th::subsection_header(ui, "Sliders");
+    th::subsection_header(ui, "Gameplay");
     let (mut si, mut so) = (st.cfg.snake_in, st.cfg.snake_out);
     let c1 = th::switch_row(ui, "snake_in", "Snaking in sliders", &mut si);
     let c2 = th::switch_row(ui, "snake_out", "Snaking out sliders", &mut so);
@@ -1447,14 +1649,19 @@ fn tab_preview(ui: &mut Ui, st: &mut Studio, out: &mut UiOut) {
         st.cfg.save();
         out.snaking = Some((si, so));
     }
-    th::subsection_header(ui, "Effects");
     let mut hl = st.cfg.hit_lighting;
     if th::switch_row(ui, "hitlight", "Hit lighting", &mut hl) {
         st.cfg.hit_lighting = hl;
         st.cfg.save();
         out.hit_lighting = Some(hl);
     }
-    th::subsection_header(ui, "Audio and cursor");
+    let mut c = st.cfg.cursor_scale;
+    if th::value_slider_def(ui, "cursor", "Cursor size", &format!("{:.0}%", st.cfg.cursor_scale * 100.0), &mut c, (0.5, 2.0), (0.3, 3.0), 0.01, 100.0, Some(1.0)) {
+        st.cfg.cursor_scale = c;
+        st.cfg.save();
+        out.cursor = Some(st.cfg.cursor_scale);
+    }
+    th::subsection_header(ui, "Sound");
     let mut on = !st.cfg.muted;
     if th::switch_row(ui, "sound", "Sound (off until you turn it on)", &mut on) {
         st.cfg.muted = !on;
@@ -1475,31 +1682,123 @@ fn tab_preview(ui: &mut Ui, st: &mut Studio, out: &mut UiOut) {
         st.cfg.save();
         out.offset = Some(off);
     }
-    let mut sp = st.cfg.speed;
-    if th::value_slider_def(ui, "speedrow", "Playback speed", &format!("{}x", fmt_speed(st.cfg.speed)), &mut sp, (0.25, 2.0), (0.1, 2.0), 0.01, 1.0, Some(1.0)) {
-        st.cfg.speed = sp.clamp(0.1, 2.0);
-        st.cfg.save();
-        out.speed = Some(st.cfg.speed);
+    th::note(ui, "The music offset moves the song against the map; hit sounds stay on the objects. Keys: Space pauses (so does a click on the view), Left and Right seek 5 seconds, Up and Down change the volume, F2 plays a random map.");
+    th::subsection_header(ui, "Interface");
+    // a slider from 50% to 200% in steps of 10%; the size changes when it is let go (the slider is part of the interface, so it
+    // would move under the pointer while it is dragged)
+    let shown = st.ui_pending.unwrap_or(st.ui_now);
+    let mut v = shown.clamp(0.5, 2.0);
+    let text = format!("{}%", (shown * 100.0).round() as i32);
+    if th::value_slider_def(ui, "ui_scale", "Interface size", &text, &mut v, (0.5, 2.0), (0.5, 2.0), 0.1, 100.0, Some(1.0)) {
+        st.ui_pending = Some(v);
     }
-    let mut c = st.cfg.cursor_scale;
-    if th::value_slider_def(ui, "cursor", "Cursor size", &format!("{:.0}%", st.cfg.cursor_scale * 100.0), &mut c, (0.5, 2.0), (0.3, 3.0), 0.01, 100.0, Some(1.0)) {
-        st.cfg.cursor_scale = c;
-        st.cfg.save();
-        out.cursor = Some(st.cfg.cursor_scale);
+    if st.ui_pending.is_some() && !ui.input(|i| i.pointer.any_down()) {
+        if let Some(x) = st.ui_pending.take() {
+            st.cfg.ui_scale = x;
+            st.cfg.save();
+        }
     }
-    th::note(ui, "The music offset moves the song against the map; hit sounds stay on the objects. Space pauses, left and right seek 5 seconds, up and down change the volume. Click the view to pause.");
+    if th::button_wide(ui, "Back to 100%", Kind::Dark, (st.cfg.ui_scale - 1.0).abs() > 0.01).clicked() {
+        st.cfg.ui_scale = 1.0;
+        st.cfg.save();
+    }
+    th::note(ui, "A smaller interface leaves more room for the gameplay preview. Ctrl + and Ctrl - change it from anywhere, Ctrl 0 goes back to 100%.");
 }
 
-fn tab_export(ui: &mut Ui, st: &mut Studio) {
-    th::subsection_header(ui, "Export");
-    choice(ui, st, "export", "Export sizes", &["1x", "2x", "both"]);
-    if th::button_wide(ui, "Export images...", Kind::Purple, true).clicked() {
-        st.export();
+/// A row that folds the settings under it away (folded at first); returns whether it is open.
+fn fold(ui: &mut Ui, id: &str, label: &str) -> bool {
+    let key = ui.scope_id().with(("fold", id));
+    let mut open = ui.data(|d| d.get_temp::<bool>(key).unwrap_or(false));
+    let w = ui.available_width() - 22.0;
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0 + th::ROW_GAP), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let r = Rect::from_min_size(r.min + Vec2::new(12.0, 0.0), Vec2::new(r.width(), r.height() - th::ROW_GAP));
+    let h = th::ease(ui, resp.id.with("h"), resp.hovered());
+    if h > 0.01 {
+        ui.painter().rect_filled(r, CornerRadius::same(5), Color32::from_white_alpha((h * 14.0) as u8));
     }
-    th::subsection_header(ui, "History");
-    tab_history(ui, st);
-    th::subsection_header(ui, "Import");
-    tab_import(ui, st);
+    let t = th::ease(ui, resp.id.with("open"), open);
+    let c = Pos2::new(r.left() + 16.0, r.center().y);
+    // the chevron turns from pointing right to pointing down
+    let closed = [Vec2::new(-2.5, -5.0), Vec2::new(2.5, 0.0), Vec2::new(-2.5, 5.0)];
+    let opened = [Vec2::new(-5.0, -2.5), Vec2::new(0.0, 2.5), Vec2::new(5.0, -2.5)];
+    let pts = (0..3).map(|i| c + closed[i] + (opened[i] - closed[i]) * t).collect();
+    ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8, CONTENT2)));
+    ui.painter().text(Pos2::new(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, label, FontId::new(15.0, FontFamily::Proportional), th::lerp_c(CONTENT2, CONTENT1, h));
+    if resp.clicked() {
+        open = !open;
+        ui.data_mut(|d| d.insert_temp(key, open));
+    }
+    open
+}
+
+/// New, Open and Save in one menu, with a dot on it while there are unsaved changes.
+fn file_menu(ui: &mut Ui, st: &mut Studio) {
+    let resp = th::button(ui, "File", Kind::Ghost, true);
+    if st.dirty {
+        let d = Pos2::new(resp.rect.right() - 7.0, resp.rect.top() + 8.0);
+        ui.painter().circle_filled(d, 3.5, Color32::from_rgb(0xff, 0xad, 0x4d));
+    }
+    let resp = if st.dirty { resp.on_hover_text("Unsaved changes") } else { resp };
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).gap(6.0).show(|ui| {
+        ui.set_width(230.0);
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        if menu_row(ui, "New", "", "Start again from the default animation", true) {
+            st.new_settings();
+            ui.close();
+        }
+        if menu_row(ui, "Open...", "", "Open a saved settings file", true) {
+            st.pick(PickKind::OpenSettings);
+            ui.close();
+        }
+        if menu_row(ui, "Save", "Ctrl+S", "Save the settings", true) {
+            st.save();
+            ui.close();
+        }
+    });
+}
+
+/// A line of a menu: its label, a shortcut on the right, and a tip (greyed out and not clickable when it cannot be done now).
+pub(crate) fn menu_row(ui: &mut Ui, label: &str, keys: &str, tip: &str, enabled: bool) -> bool {
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.0), Sense::click());
+    let resp = if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp };
+    let resp = resp.on_hover_text(tip);
+    if resp.hovered() && enabled {
+        ui.painter().rect_filled(r, CornerRadius::same(4), DARK3);
+    }
+    ui.painter().text(r.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, label, FontId::new(15.0, FontFamily::Proportional), if enabled { CONTENT1 } else { LIGHT3 });
+    if !keys.is_empty() {
+        ui.painter().text(r.right_center() - Vec2::new(10.0, 0.0), Align2::RIGHT_CENTER, keys, FontId::new(13.0, th::light()), LIGHT3);
+    }
+    resp.clicked() && enabled
+}
+
+/// "Export images", and next to it the rest of exporting: the sizes, the history of saved versions, and working settings out of
+/// existing images.
+fn export_buttons(ui: &mut Ui, st: &mut Studio) {
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 7.0;
+        if th::button(ui, "Export images", Kind::Accent, true).on_hover_text("Choose the sizes and the folder, and export the followpoint-N.png files").clicked() {
+            st.export();
+        }
+        let more = th::button_fixed(ui, 30.0, "", Kind::Accent, true).on_hover_text("History and import");
+        let c = more.rect.center() + Vec2::new(0.0, 0.5);
+        ui.painter().add(egui::Shape::line(vec![c + Vec2::new(-4.0, -2.0), c + Vec2::new(0.0, 2.0), c + Vec2::new(4.0, -2.0)], Stroke::new(1.8, CONTENT1)));
+        egui::Popup::menu(&more).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).gap(6.0).show(|ui| {
+            ui.set_width(400.0);
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                ui.add_space(6.0);
+                if fold(ui, "export-history", &format!("History ({} saved)", st.history.len())) {
+                    tab_history(ui, st);
+                }
+                if fold(ui, "export-import", "Import from existing images") {
+                    tab_import(ui, st);
+                }
+                ui.add_space(6.0);
+            });
+        });
+    });
 }
 
 fn tab_history(ui: &mut Ui, st: &mut Studio) {

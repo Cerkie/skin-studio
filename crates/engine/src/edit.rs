@@ -39,6 +39,10 @@ fn default_deband_target() -> restore::Target {
     restore::Target::Both
 }
 
+fn default_grain_size() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Op {
     Resize { w: usize, h: usize, mode: Resample },
@@ -46,8 +50,9 @@ pub enum Op {
     /// Turn clockwise by this many quarter turns.
     Rotate { quarter_turns: u8 },
     Crop { x: usize, y: usize, w: usize, h: usize },
-    /// Cut away the empty border: every pixel with an alpha of at most `threshold` (0 to 1) counts as empty.
-    Trim { threshold: f32 },
+    /// Cut away the empty border: every pixel with an alpha of at most `threshold` (0 to 1) counts as empty. `keep_center`: evenly
+    /// from opposite sides, so a centered element stays centered (older edits load without it).
+    Trim { threshold: f32, #[serde(default)] keep_center: bool },
     /// Brightness and contrast (-1 to 1), saturation (-1 grey to 1 doubled) and hue (degrees).
     Adjust { brightness: f32, contrast: f32, saturation: f32, hue: f32 },
     /// Mix the colour towards `rgb` (0 to 1 each) by `strength`.
@@ -65,11 +70,12 @@ pub enum Op {
     AntiAlias(restore::AntiAlias),
     /// Add an empty (or filled) border: `amount` pixels on every side.
     Expand { amount: usize, fill: Fill },
-    /// Remove banding from gradients. `radius`: how far away (in pixels) it looks for pixels to average with; `threshold`: how different they may
-    /// be (in 8-bit levels) to still count as the same band; `iterations`: how many times it goes over the picture; `grain`: the spread of the
-    /// noise that fills the steps in (8-bit levels), of the given `kind`, grey when `mono`; `room`: give a glow that the picture cuts off
-    /// the room to fade out.
-    Deband { radius: f32, threshold: f32, iterations: usize, grain: f32, kind: Grain, mono: bool, room: bool, luma: restore::LumaScale, limit: f32, elast: f32, narrowing: bool, prefilter: f32, protect: restore::Mask, adv: deband::Advanced, #[serde(default = "default_deband_target")] target: restore::Target },
+    /// Remove banding from gradients, by `adv.mode` (see `deband::Mode`). `radius`: half the widest band rebuilt (or how far the averaging
+    /// looks); `threshold`: the largest step (in 8-bit levels) that still counts as banding; `iterations`: relaxing or averaging passes;
+    /// `grain`: the spread of the noise added (8-bit levels), of the given `kind`, grey when `mono`, Gaussian grain in clumps of
+    /// `grain_size` pixels; `room`: give a glow that the picture cuts off the room to fade out. (Edits saved with the removed
+    /// `narrowing` and `prefilter` settings load without them.)
+    Deband { radius: f32, threshold: f32, iterations: usize, grain: f32, #[serde(default = "default_grain_size")] grain_size: f32, kind: Grain, mono: bool, room: bool, luma: restore::LumaScale, limit: f32, elast: f32, protect: restore::Mask, adv: deband::Advanced, #[serde(default = "default_deband_target")] target: restore::Target },
 }
 
 /// What a border that is added is filled with.
@@ -97,10 +103,46 @@ impl Fill {
 pub use crate::deband::{Advanced, Grain, Mode as DebandMode};
 
 impl Op {
-    /// A deband made from the single slider of the first version: from a light touch (0) to a heavy one (1), with `grain` levels of uniform noise.
+    /// A deband made from the single slider of the first version: from a light touch (0) to a heavy one (1), with `grain` levels of noise.
     pub fn deband(strength: f32, grain: f32) -> Op {
         let s = strength.clamp(0.0, 1.0);
-        Op::Deband { radius: 8.0 + 80.0 * s, threshold: 2.0 + 8.0 * s, iterations: 1 + (5.0 * s).round() as usize, grain, kind: if grain > 0.0 { Grain::Uniform } else { Grain::None }, mono: false, room: true, luma: restore::LumaScale::off(), limit: 0.0, elast: 3.0, narrowing: false, prefilter: 0.0, protect: restore::Mask { invert: true, ..restore::Mask::off() }, adv: deband::Advanced::default(), target: restore::Target::Both }
+        Op::Deband { radius: 8.0 + 80.0 * s, threshold: 2.0 + 8.0 * s, iterations: 1 + (5.0 * s).round() as usize, grain, grain_size: 1.0, kind: if grain > 0.0 { Grain::Gaussian } else { Grain::None }, mono: false, room: true, luma: restore::LumaScale::off(), limit: 0.0, elast: 3.0, protect: restore::Mask { invert: true, ..restore::Mask::off() }, adv: deband::Advanced::default(), target: restore::Target::Both }
+    }
+
+    /// A plain deband by one method: no grain, limit, mask or padding.
+    pub fn deband_method(mode: deband::Mode, radius: f32, threshold: f32, iterations: usize) -> Op {
+        Op::Deband { radius, threshold, iterations, grain: 0.0, grain_size: 1.0, kind: Grain::None, mono: true, room: false, luma: restore::LumaScale::off(), limit: 0.0, elast: 3.0, protect: restore::Mask::off(), adv: deband::Advanced { mode, ..deband::Advanced::default() }, target: restore::Target::Both }
+    }
+
+    /// This edit as it is to be done on another picture of a batch. `from` is the size of the picture it was set up on and `to` that of
+    /// the other one; `k` how many of the other's pixels one of the first one's is (2 from a 1x picture to an @2x one, 0.5 the other
+    /// way, 1 between pictures of the same resolution). Measures in pixels follow `k`; a resize keeps its proportions to the picture
+    /// (half as wide stays half as wide); a crop only fits a picture of the same size (scaled by `k`) and is `None` for any other.
+    pub fn for_picture(&self, from: (usize, usize), to: (usize, usize), k: f32) -> Option<Op> {
+        let px = |v: f32| v * k;
+        let px_u8 = |v: u8| ((v as f32 * k).round() as u8).max(if v > 0 { 1 } else { 0 });
+        let mask = |m: restore::Mask| restore::Mask { grow: px_u8(m.grow), ..m };
+        let (fw, fh) = (from.0.max(1) as f32, from.1.max(1) as f32);
+        Some(match self.clone() {
+            Op::Resize { w, h, mode } => Op::Resize { w: ((to.0 as f32 * w as f32 / fw).round() as usize).max(1), h: ((to.1 as f32 * h as f32 / fh).round() as usize).max(1), mode },
+            Op::Crop { x, y, w, h } => {
+                if (to.0 as f32 - fw * k).abs() > 1.0 || (to.1 as f32 - fh * k).abs() > 1.0 {
+                    return None;
+                }
+                let s = |v: usize| (v as f32 * k).round() as usize;
+                Op::Crop { x: s(x), y: s(y), w: s(w).max(1), h: s(h).max(1) }
+            }
+            Op::Expand { amount, fill } => Op::Expand { amount: (amount as f32 * k).round() as usize, fill },
+            Op::Blur { sigma } => Op::Blur { sigma: px(sigma) },
+            Op::Sharpen { amount, sigma } => Op::Sharpen { amount, sigma: px(sigma) },
+            Op::Dehalo(o) => Op::Dehalo(restore::Dehalo { blur: px(o.blur), rx: px_u8(o.rx), ry: px_u8(o.ry), mask: mask(o.mask), ..o }),
+            Op::Denoise(o) => Op::Denoise(restore::Denoise { search: px_u8(o.search), patch: px_u8(o.patch), sigma_s: px(o.sigma_s), mask: mask(o.mask), ..o }),
+            Op::AntiAlias(o) => Op::AntiAlias(restore::AntiAlias { reach: px(o.reach), mask: mask(o.mask), ..o }),
+            Op::Deband { radius, threshold, iterations, grain, grain_size, kind, mono, room, luma, limit, elast, protect, adv, target } => {
+                Op::Deband { radius: px(radius), threshold, iterations, grain, grain_size: px(grain_size).max(1.0), kind, mono, room, luma, limit, elast, protect: mask(protect), adv, target }
+            }
+            other => other,
+        })
     }
 
     pub fn name(&self) -> &'static str {
@@ -136,7 +178,7 @@ pub fn apply(src: &Img, op: &Op) -> Img {
         Op::Flip { horizontal } => flip(src, *horizontal),
         Op::Rotate { quarter_turns } => rotate(src, *quarter_turns),
         Op::Crop { x, y, w, h } => crop(src, *x, *y, *w, *h),
-        Op::Trim { threshold } => trim(src, *threshold),
+        Op::Trim { threshold, keep_center } => trim(src, *threshold, *keep_center),
         Op::Adjust { brightness, contrast, saturation, hue } => adjust(src, *brightness, *contrast, *saturation, *hue),
         Op::Tint { rgb, strength } => map_straight(src, |c, a| (std::array::from_fn(|k| c[k] + (rgb[k] - c[k]) * strength.clamp(0.0, 1.0)), a)),
         Op::Opacity { factor } => {
@@ -151,34 +193,20 @@ pub fn apply(src: &Img, op: &Op) -> Img {
         Op::Dehalo(o) => restore::dehalo(src, o),
         Op::Denoise(o) => restore::denoise(src, o),
         Op::AntiAlias(o) => restore::antialias(src, o),
-        Op::Deband { radius, threshold, iterations, grain, kind, mono, room, luma, limit, elast, narrowing, prefilter, protect, adv, target } => {
+        Op::Deband { radius, threshold, iterations, grain, grain_size, kind, mono, room, luma, limit, elast, protect, adv, target } => {
             let thr_rgb = if *target != restore::Target::Alpha { *threshold } else { 0.0 };
             let thr_a = if *target != restore::Target::Colour { *threshold } else { 0.0 };
-            let p = deband::Params { radius: *radius, thr_rgb, thr_a, iterations: (*iterations).clamp(1, 12), grain: *grain, kind: *kind, mono: *mono, quantize: false, limit: *limit, elast: *elast, narrowing: *narrowing, adv: *adv };
+            let p = deband::Params { radius: *radius, thr_rgb, thr_a, iterations: (*iterations).clamp(1, 12), quantize: false, limit: *limit, elast: *elast, adv: *adv };
             let padded: Option<Img> = if *room { room_for_the_fade(src) } else { None };
             let base: &Img = padded.as_ref().unwrap_or(src);
             if protect.show {
                 return restore::mask_image(base, protect);
             }
-            // pfdeband: the banding is looked for in a slightly blurred copy (noise would hide it), and what the blur took away is put back
-            let blurred: Option<Img> = (*prefilter > 0.05).then(|| img::blur(base, *prefilter));
-            let work: &Img = blurred.as_ref().unwrap_or(base);
-            let mut out = deband::deband(work, &p);
-            if let Some(ref w_img) = blurred {
-                out.px.par_iter_mut().zip(base.px.par_iter()).zip(w_img.px.par_iter()).for_each(|((o, b), w)| {
-                    let a = (o[3] + b[3] - w[3]).clamp(0.0, 1.0);
-                    *o = [(o[0] + b[0] - w[0]).clamp(0.0, a), (o[1] + b[1] - w[1]).clamp(0.0, a), (o[2] + b[2] - w[2]).clamp(0.0, a), a];
-                });
-            }
-            if luma.scaling == 0.0 && !protect.enabled {
-                out
-            } else {
-                // the dark parts get all of it and the light ones hardly any; the mask keeps it off edges and details
-                let lw = restore::luma_weights(base, luma);
-                let mw = restore::mask_weights(base, protect);
-                let w: Vec<f32> = lw.par_iter().zip(mw.par_iter()).map(|(a, b)| a * b).collect();
-                restore::merge_weighted(base, &out, &w)
-            }
+            let out = deband::deband(base, &p);
+            // the mask keeps it off edges and details
+            let out = if protect.enabled { restore::merge_weighted(base, &out, &restore::mask_weights(base, protect)) } else { out };
+            // then the grain over all of it, as vsdeband's Grainer puts it on a debanded clip, with its luma scaling
+            deband::grain(&out, *kind, *grain, *grain_size, *mono, *target != restore::Target::Alpha, *target != restore::Target::Colour, luma)
         }
     }
 }
@@ -524,8 +552,15 @@ pub fn content_box(src: &Img, threshold: f32) -> Option<(usize, usize, usize, us
     (x0 != usize::MAX).then_some((x0, y0, x1 - x0 + 1, y1 - y0 + 1))
 }
 
-pub fn trim(src: &Img, threshold: f32) -> Img {
+/// Cut away the empty border. `keep_center`: take the same from the left as from the right and from the top as from the bottom, so
+/// the middle of the picture stays where it is (osu! draws most elements by their middle; an uneven trim moves them on screen).
+pub fn trim(src: &Img, threshold: f32, keep_center: bool) -> Img {
     match content_box(src, threshold) {
+        Some((x, y, w, h)) if keep_center => {
+            let mx = x.min(src.w - (x + w));
+            let my = y.min(src.h - (y + h));
+            crop(src, mx, my, src.w - 2 * mx, src.h - 2 * my)
+        }
         Some((x, y, w, h)) => crop(src, x, y, w, h),
         None => Img::new(1, 1),
     }
@@ -661,26 +696,10 @@ pub fn load_png(path: &Path) -> Result<Img, String> {
     Ok(Img { w, h, px })
 }
 
-/// How a picture is stored when it is saved. Everything before that is done in 32-bit floating point.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Depth {
-    Bits8,
-    Bits16,
-}
-
-impl Depth {
-    pub const ALL: [Depth; 2] = [Depth::Bits8, Depth::Bits16];
-    pub fn name(self) -> &'static str {
-        match self {
-            Depth::Bits8 => "8 bit",
-            Depth::Bits16 => "16 bit",
-        }
-    }
-}
-
+/// How a picture is stored when it is saved: always 8 bit (the game rounds a 16-bit file to 8 bits, without dither, so 16 bits would
+/// bring the bands back). Everything before that is done in 32-bit floating point.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Output {
-    pub depth: Depth,
     /// Dither when rounding to 8 bit (a fixed pattern, so the same picture always gives the same file). Values that are already whole levels
     /// (an untouched picture) are not changed by it.
     pub dither: bool,
@@ -688,38 +707,19 @@ pub struct Output {
 
 impl Default for Output {
     fn default() -> Output {
-        Output { depth: Depth::Bits8, dither: true }
+        Output { dither: true }
     }
 }
 
-/// Straight 8-bit RGBA of a picture (parallelized per row with rayon). Rounded, with dither if asked: a value within a
-/// thousandth of a level of a whole level is rounded to it, so that an untouched picture comes back exactly as it was loaded.
+/// Straight 8-bit RGBA of a picture (parallelized per row with rayon). Rounded, or with dither if asked (`img::screen_u8`: dithered as
+/// the game shows it, color times alpha); a pixel already on whole levels is kept, so an untouched picture comes back exactly.
 pub fn to_rgba8_with(img: &Img, dither: bool) -> Vec<u8> {
     let w = img.w.max(1);
     let mut out = vec![0u8; img.px.len() * 4];
     out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row_out)| {
         let row_px = &img.px[y * w..(y * w + row_out.len() / 4)];
         for (x, p) in row_px.iter().enumerate() {
-            let a = p[3];
-            let c = if a > 1e-6 {
-                let inv = 1.0 / a;
-                [p[0] * inv, p[1] * inv, p[2] * inv]
-            } else {
-                [0.0; 3]
-            };
-            let o = x * 4;
-            for (k, v) in [c[0], c[1], c[2], a].into_iter().enumerate() {
-                let lv = v.clamp(0.0, 1.0) * 255.0;
-                let near = lv.round();
-                let q = if !dither || (lv - near).abs() < 1e-3 || lv <= 0.25 || lv >= 254.75 {
-                    near
-                } else {
-                    let (ox, oy) = (k as f32 * 41.0 + 5.0, k as f32 * 13.0 + 3.0);
-                    let t = (0.06711056 * (x as f32 + ox) + 0.00583715 * (y as f32 + oy)).fract();
-                    (lv + (52.9829189 * t).fract()).floor()
-                };
-                row_out[o + k] = q.clamp(0.0, 255.0) as u8;
-            }
+            row_out[x * 4..x * 4 + 4].copy_from_slice(&crate::img::screen_u8(*p, x, y, dither, true));
         }
     });
     out
@@ -730,64 +730,21 @@ pub fn to_rgba8(img: &Img) -> Vec<u8> {
     to_rgba8_with(img, false)
 }
 
-/// Same quantization and dither as [`to_rgba8_with`], premultiplied in-place in the same parallel pass for screen display.
+/// Same quantization and dither as [`to_rgba8_with`], premultiplied in-place in the same parallel pass for screen display (rounded as
+/// the game's blending rounds it).
 pub fn to_display_rgba8_with(img: &Img, dither: bool) -> Vec<u8> {
     let w = img.w.max(1);
     let mut out = vec![0u8; img.px.len() * 4];
     out.par_chunks_mut(w * 4).enumerate().for_each(|(y, row_out)| {
         let row_px = &img.px[y * w..(y * w + row_out.len() / 4)];
         for (x, p) in row_px.iter().enumerate() {
-            let a = p[3];
-            let c = if a > 1e-6 {
-                let inv = 1.0 / a;
-                [p[0] * inv, p[1] * inv, p[2] * inv]
-            } else {
-                [0.0; 3]
-            };
-            let mut q8 = [0u8; 4];
-            for (k, v) in [c[0], c[1], c[2], a].into_iter().enumerate() {
-                let lv = v.clamp(0.0, 1.0) * 255.0;
-                let near = lv.round();
-                let q = if !dither || (lv - near).abs() < 1e-3 || lv <= 0.25 || lv >= 254.75 {
-                    near
-                } else {
-                    let (ox, oy) = (k as f32 * 41.0 + 5.0, k as f32 * 13.0 + 3.0);
-                    let t = (0.06711056 * (x as f32 + ox) + 0.00583715 * (y as f32 + oy)).fract();
-                    (lv + (52.9829189 * t).fract()).floor()
-                };
-                q8[k] = q.clamp(0.0, 255.0) as u8;
-            }
+            let q8 = crate::img::screen_u8(*p, x, y, dither, true);
             let a_u = q8[3] as u32;
             let o = x * 4;
             row_out[o] = ((q8[0] as u32 * a_u + 127) / 255) as u8;
             row_out[o + 1] = ((q8[1] as u32 * a_u + 127) / 255) as u8;
             row_out[o + 2] = ((q8[2] as u32 * a_u + 127) / 255) as u8;
             row_out[o + 3] = q8[3];
-        }
-    });
-    out
-}
-
-/// Straight 16-bit RGBA, big-endian as a PNG stores it.
-pub fn to_rgba16(img: &Img) -> Vec<u8> {
-    let w = img.w.max(1);
-    let mut out = vec![0u8; img.px.len() * 8];
-    out.par_chunks_mut(w * 8).enumerate().for_each(|(y, row_out)| {
-        let row_px = &img.px[y * w..(y * w + row_out.len() / 8)];
-        for (x, p) in row_px.iter().enumerate() {
-            let a = p[3];
-            let c = if a > 1e-9 {
-                let inv = 1.0 / a;
-                [p[0] * inv, p[1] * inv, p[2] * inv]
-            } else {
-                [0.0; 3]
-            };
-            let o = x * 8;
-            for (k, v) in [c[0], c[1], c[2], a].into_iter().enumerate() {
-                let b = ((v.clamp(0.0, 1.0) * 65535.0).round() as u16).to_be_bytes();
-                row_out[o + k * 2] = b[0];
-                row_out[o + k * 2 + 1] = b[1];
-            }
         }
     });
     out
@@ -801,18 +758,9 @@ pub fn save_png_with(path: &Path, img: &Img, output: Output) -> Result<(), Strin
     let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut enc = png::Encoder::new(std::io::BufWriter::new(file), img.w as u32, img.h as u32);
     enc.set_color(png::ColorType::Rgba);
-    let data = match output.depth {
-        Depth::Bits8 => {
-            enc.set_depth(png::BitDepth::Eight);
-            to_rgba8_with(img, output.dither)
-        }
-        Depth::Bits16 => {
-            enc.set_depth(png::BitDepth::Sixteen);
-            to_rgba16(img)
-        }
-    };
+    enc.set_depth(png::BitDepth::Eight);
     let mut w = enc.write_header().map_err(|e| e.to_string())?;
-    w.write_image_data(&data).map_err(|e| e.to_string())
+    w.write_image_data(&to_rgba8_with(img, output.dither)).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -907,9 +855,23 @@ mod tests {
         t.px[2 * 6 + 3] = [1.0, 1.0, 1.0, 1.0];
         t.px[3 * 6 + 4] = [1.0, 1.0, 1.0, 0.5];
         assert_eq!(content_box(&t, 0.0), Some((3, 2, 2, 2)));
-        let tr = trim(&t, 0.0);
+        let tr = trim(&t, 0.0, false);
         assert_eq!((tr.w, tr.h), (2, 2));
-        assert_eq!(trim(&Img::new(4, 4), 0.0).w, 1);
+        assert_eq!(trim(&Img::new(4, 4), 0.0, true).w, 1);
+    }
+
+    #[test]
+    fn a_batch_edit_follows_the_resolution_and_the_size_of_each_picture() {
+        // set up on a 1x picture of 100 x 50, done on its @2x (200 x 100) and on a different 1x picture (64 x 64)
+        let resize = Op::Resize { w: 50, h: 25, mode: Resample::Smooth };
+        assert_eq!(resize.for_picture((100, 50), (200, 100), 2.0), Some(Op::Resize { w: 100, h: 50, mode: Resample::Smooth }));
+        assert_eq!(resize.for_picture((100, 50), (64, 64), 1.0), Some(Op::Resize { w: 32, h: 32, mode: Resample::Smooth }), "half the size stays half");
+        assert_eq!(Op::Blur { sigma: 1.5 }.for_picture((100, 50), (200, 100), 2.0), Some(Op::Blur { sigma: 3.0 }));
+        assert_eq!(Op::Blur { sigma: 1.5 }.for_picture((200, 100), (100, 50), 0.5), Some(Op::Blur { sigma: 0.75 }));
+        let crop = Op::Crop { x: 10, y: 5, w: 20, h: 10 };
+        assert_eq!(crop.for_picture((100, 50), (200, 100), 2.0), Some(Op::Crop { x: 20, y: 10, w: 40, h: 20 }));
+        assert_eq!(crop.for_picture((100, 50), (64, 64), 1.0), None, "a crop does not fit another picture");
+        assert_eq!(Op::Invert.for_picture((1, 1), (5, 5), 2.0), Some(Op::Invert));
     }
 
     #[test]
@@ -967,9 +929,10 @@ mod tests {
             }
         }
         let out = apply(&im, &Op::deband(1.0, 0.0));
+        // (the rebuilt slope lies between the stored levels: nothing moves by more than half a level, but most pixels move)
+        let moved = (0..w * h).filter(|&i| (out.px[i][0] - im.px[i][0]).abs() * 255.0 > 0.1).count();
+        assert!(moved > w * h / 2, "only {moved} pixels changed");
         let level = |i: &Img, x: usize, y: usize| (i.px[y * w + x][0] * 255.0).round() as i32;
-        let changed = (0..w * h).filter(|i| level(&out, i % w, i / w) != level(&im, i % w, i / w)).count();
-        assert!(changed > w * h / 10, "only {changed} pixels changed");
         // (towards the sides of a picture there is only a neighbour on one side, which tilts the average of a slope)
         let worst = (0..w * h).filter(|i| (300..400).contains(&(i % w))).map(|i| (level(&out, i % w, i / w) - level(&im, i % w, i / w)).abs()).max().unwrap();
         assert!(worst <= 3, "a pixel moved by {worst} levels");
@@ -1109,7 +1072,7 @@ mod timing {
             Op::Flip { horizontal: true },
             Op::Rotate { quarter_turns: 1 },
             Op::Crop { x: 10, y: 10, w: 1500, h: 1500 },
-            Op::Trim { threshold: 0.0 },
+            Op::Trim { threshold: 0.0, keep_center: false },
             Op::Adjust { brightness: 0.1, contrast: 0.1, saturation: 0.1, hue: 20.0 },
             Op::Tint { rgb: [1.0, 0.0, 0.0], strength: 0.3 },
             Op::Blur { sigma: 3.0 },
@@ -1145,28 +1108,12 @@ mod deband_pictures {
             for s in [0.5f32, 1.0] {
                 save_png(&dir.join(format!("out{}.png", (s * 10.0) as i32)), &apply(&im, &Op::deband(s, 0.0))).unwrap();
             }
-            let mk = |pre: f32, limit: f32, name: &str| {
-                let op = Op::Deband { radius: 64.0, threshold: 8.0, iterations: 4, grain: 0.0, kind: Grain::None, mono: true, room: false, luma: restore::LumaScale::off(), limit, elast: 3.0, narrowing: false, prefilter: pre, protect: restore::Mask::off(), adv: deband::Advanced::default(), target: restore::Target::Both };
-                save_png(&dir.join(name), &apply(&im, &op)).unwrap();
-            };
-            let mm = |mode: deband::Mode, thr1: f32, thr2: f32, name: &str| {
-                let op = Op::Deband { radius: 64.0, threshold: 4.0, iterations: 4, grain: 0.0, kind: Grain::None, mono: true, room: false, luma: restore::LumaScale::off(), limit: 0.0, elast: 3.0, narrowing: false, prefilter: 0.0, protect: restore::Mask::off(), adv: deband::Advanced { mode, thr1, thr2, ..deband::Advanced::default() }, target: restore::Target::Both };
+            for mode in deband::Mode::ALL {
                 let t = std::time::Instant::now();
-                save_png(&dir.join(name), &apply(&im, &op)).unwrap();
+                let name = format!("m_{mode:?}.png").to_lowercase();
+                save_png(&dir.join(&name), &apply(&im, &Op::deband_method(mode, 64.0, 3.0, 4))).unwrap();
                 eprintln!("{name}: {:?}", t.elapsed());
-            };
-            for (t1, t2) in [(40.0, 2.0), (40.0, 4.0), (40.0, 8.0), (80.0, 4.0), (80.0, 8.0)] {
-                mm(deband::Mode::Angle, t1, t2, &format!("g_angle_{t1}_{t2}.png"));
-                mm(deband::Mode::Smooth, t1, t2, &format!("g_smooth_{t1}_{t2}.png"));
             }
-            mm(deband::Mode::Pairs, 0.0, 0.0, "m_pairs.png");
-            mm(deband::Mode::Smooth, 0.0, 0.0, "m_smooth0.png");
-            mm(deband::Mode::Smooth, 24.0, 4.0, "m_smooth1.png");
-            mm(deband::Mode::Angle, 24.0, 4.0, "m_angle1.png");
-            mk(0.0, 0.0, "v_plain.png");
-            mk(1.5, 0.0, "v_pre.png");
-            mk(0.0, 3.0, "v_limit.png");
-            mk(1.5, 3.0, "v_both.png");
             return;
         }
         let n = 512usize;
@@ -1185,6 +1132,9 @@ mod deband_pictures {
         save_png(&dir.join("src.png"), &im).unwrap();
         for s in [0.5f32, 1.0] {
             save_png(&dir.join(format!("out{}.png", (s * 10.0) as i32)), &apply(&im, &Op::deband(s, 0.0))).unwrap();
+        }
+        for mode in deband::Mode::ALL {
+            save_png(&dir.join(format!("m_{mode:?}.png").to_lowercase()), &apply(&im, &Op::deband_method(mode, 64.0, 3.0, 4))).unwrap();
         }
     }
 }
@@ -1239,32 +1189,16 @@ mod expand_tests {
         assert!(fade.px[0][3] < 0.01 && fade.px[5 * 14 + 4][3] > 0.4, "{:?} {:?}", fade.px[0], fade.px[5 * 14 + 4]);
         assert_eq!(apply(&im, &Op::Expand { amount: 0, fill: Fill::Clear }).w, 4);
         // trimming it away again gives the picture back
-        let back = apply(&clear, &Op::Trim { threshold: 0.0 });
+        let back = apply(&clear, &Op::Trim { threshold: 0.0, keep_center: false });
         assert_eq!((back.w, back.h), (4, 3));
-    }
-
-    #[test]
-    fn deband_with_luma_scaling_works_on_the_dark_parts_and_leaves_the_light_ones() {
-        // the same banded ramp twice: once dark (levels 20 to 60) and once light (levels 190 to 230)
-        let (w, h) = (400usize, 16usize);
-        let make = |base: f32| {
-            let mut im = Img::new(w, h);
-            for y in 0..h {
-                for x in 0..w {
-                    let v = (base + (x / 10) as f32) / 255.0;
-                    im.px[y * w + x] = [v, v, v, 1.0];
-                }
-            }
-            im
-        };
-        let luma = restore::LumaScale { scaling: 6.0, by_average: false };
-        let go = |im: &Img, l: restore::LumaScale| apply(im, &Op::Deband { radius: 40.0, threshold: 4.0, iterations: 3, grain: 0.0, kind: Grain::None, mono: true, room: false, luma: l, limit: 0.0, elast: 3.0, narrowing: false, prefilter: 0.0, protect: restore::Mask::off(), adv: deband::Advanced::default(), target: restore::Target::Both });
-        let changed = |a: &Img, b: &Img| a.px.iter().zip(&b.px).map(|(p, q)| (p[0] - q[0]).abs()).sum::<f32>() * 255.0 / a.px.len() as f32;
-        let (dark, light) = (make(20.0), make(190.0));
-        let (d_on, l_on) = (changed(&dark, &go(&dark, luma)), changed(&light, &go(&light, luma)));
-        let l_off = changed(&light, &go(&light, restore::LumaScale::off()));
-        assert!(d_on > 0.2, "the dark ramp is worked on: {d_on}");
-        assert!(l_on < l_off * 0.2, "the light one hardly: {l_on} against {l_off}");
+        // a picture off its middle: trimmed evenly it keeps its middle (and the larger margin is partly kept)
+        let mut off = Img::new(20, 10);
+        off.px[2 * 20 + 3] = [1.0; 4];
+        off.px[5 * 20 + 6] = [1.0; 4];
+        let even = apply(&off, &Op::Trim { threshold: 0.0, keep_center: true });
+        assert_eq!((even.w, even.h), (14, 6), "3 from each side and 2 from the top and the bottom");
+        let tight = apply(&off, &Op::Trim { threshold: 0.0, keep_center: false });
+        assert_eq!((tight.w, tight.h), (4, 4));
     }
 
     #[test]
@@ -1279,7 +1213,7 @@ mod expand_tests {
                 im.px[y * w + x] = [v, v, v, 1.0];
             }
         }
-        let out = apply(&im, &Op::Deband { radius: 24.0, threshold: 4.0, iterations: 3, grain: 0.0, kind: Grain::None, mono: true, room: false, luma: restore::LumaScale::off(), limit: 0.0, elast: 3.0, narrowing: false, prefilter: 0.0, protect: restore::Mask::off(), adv: deband::Advanced::default(), target: restore::Target::Both });
+        let out = apply(&im, &Op::deband_method(deband::Mode::Curve, 24.0, 4.0, 3));
         // the result is not rounded: it holds the ramp between the levels
         let off_grid = out.px.iter().filter(|p| ((p[0] * 255.0).fract() - 0.0).abs() > 0.1 && (p[0] * 255.0).fract() < 0.9).count();
         assert!(off_grid > w * h / 3, "{off_grid} values between levels");
@@ -1287,13 +1221,6 @@ mod expand_tests {
         let err = |bytes: &[u8]| (150..450).map(|x| (0..h).map(|y| bytes[(y * w + x) * 4] as f32).sum::<f32>() / h as f32 - truth(x) * 255.0).map(|d| d.abs()).sum::<f32>() / 300.0;
         let (plain, dithered) = (err(&to_rgba8_with(&out, false)), err(&to_rgba8_with(&out, true)));
         assert!(dithered < plain * 0.8 || dithered < 0.2, "plain {plain} dithered {dithered}");
-        // 16 bit keeps it
-        let dir = std::env::temp_dir().join(format!("deep-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("deep.png");
-        save_png_with(&file, &out, Output { depth: Depth::Bits16, dither: false }).unwrap();
-        let back = load_png(&file).unwrap();
-        assert!(back.px.iter().zip(&out.px).all(|(a, b)| (a[0] - b[0]).abs() < 2.0 / 65535.0), "16 bit round trip");
         // and an untouched 8-bit picture is not changed by the dither
         let mut flat = Img::new(64, 64);
         for (i, p) in flat.px.iter_mut().enumerate() {
@@ -1303,6 +1230,66 @@ mod expand_tests {
         let rgba = to_rgba8_with(&flat, false);
         let again = Img::from_straight_u8(64, 64, &rgba);
         assert_eq!(to_rgba8_with(&again, true), rgba);
-        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_dithered_slow_gradient_has_no_rings_of_clean_single_level_pixels() {
+        // 4 levels over 400 px: plain dither leaves the pixels where the value is about whole all one level (a ring per level, the
+        // band seen again); with triangular dither the spread around the true value is the same at every phase of a level
+        let (w, h) = (400usize, 64usize);
+        let truth = |x: usize| 20.0 + 4.0 * x as f32 / w as f32;
+        let mut im = Img::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let v = truth(x) / 255.0;
+                im.px[y * w + x] = [v, v, v, 1.0];
+            }
+        }
+        let rgba = to_rgba8_with(&im, true);
+        let (mut near_whole, mut near_half) = (vec![], vec![]);
+        for x in 0..w {
+            let f = truth(x).fract();
+            let spread = ((0..h).map(|y| (rgba[(y * w + x) * 4] as f32 - truth(x)).powi(2)).sum::<f32>() / h as f32).sqrt();
+            if !(0.08..=0.92).contains(&f) {
+                near_whole.push(spread);
+            } else if (0.42..=0.58).contains(&f) {
+                near_half.push(spread);
+            }
+        }
+        let mean = |v: &[f32]| v.iter().sum::<f32>() / v.len() as f32;
+        let (whole, half) = (mean(&near_whole), mean(&near_half));
+        assert!(whole > 0.75 * half, "the spread where the value is whole ({whole}) against half way ({half})");
+    }
+
+    #[test]
+    fn the_saved_file_shows_a_dark_soft_glow_without_bands_in_the_game() {
+        // a grey that darkens toward the middle while it fades out (like a slider ball's shading): color and alpha are both smooth,
+        // but what the game draws is their product, only 0 to 3 levels here, and rounding each one on its own leaves rings there
+        let (w, h) = (400usize, 6usize);
+        let mut im = Img::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let t = x as f32 / w as f32;
+                let (c, a) = (0.02 + 0.2 * t, 0.01 + 0.05 * t);
+                im.px[y * w + x] = [c * a, c * a, c * a, a];
+            }
+        }
+        let rgba = to_rgba8_with(&im, true);
+        // as the game blends it over black (straight alpha, rounded to the 8-bit screen)
+        let shown = |x: usize, y: usize| ((rgba[(y * w + x) * 4] as u32 * rgba[(y * w + x) * 4 + 3] as u32 + 127) / 255) as f32;
+        let mut worst = 0.0f32;
+        for x0 in (0..w - 16).step_by(4) {
+            let (mut got, mut want) = (0.0, 0.0);
+            for x in x0..x0 + 16 {
+                for y in 0..h {
+                    got += shown(x, y);
+                    want += im.px[y * w + x][0] * 255.0;
+                }
+            }
+            worst = worst.max((got - want).abs() / (16 * h) as f32);
+        }
+        assert!(worst < 0.15, "the average of what is shown is {worst} levels off");
+        // and a grey stays grey: no colored dither
+        assert!(rgba.chunks_exact(4).all(|p| p[0] == p[1] && p[1] == p[2]));
     }
 }

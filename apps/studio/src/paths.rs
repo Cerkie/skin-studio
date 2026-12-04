@@ -9,22 +9,96 @@ fn home() -> Option<PathBuf> {
     env_path("HOME").or_else(|| env_path("USERPROFILE"))
 }
 
-/// osu!stable's Songs folder, if it can be found in the usual places.
+/// Where osu!stable is installed, as osu!stable itself records it: the program its `.osz` files open with (it can be installed
+/// anywhere, not only in the default folder).
+#[cfg(windows)]
+fn registry_stable_dir() -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CLASSES_ROOT, RRF_RT_REG_SZ};
+    for key in ["osustable.File.osz\\Shell\\Open\\Command", "osustable.File.osk\\Shell\\Open\\Command"] {
+        let k: Vec<u16> = key.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buf = vec![0u16; 2048];
+        let mut len = (buf.len() * 2) as u32;
+        // SAFETY: the key is NUL terminated and `len` is the size of `buf` in bytes
+        let r = unsafe { RegGetValueW(HKEY_CLASSES_ROOT, k.as_ptr(), std::ptr::null(), RRF_RT_REG_SZ, std::ptr::null_mut(), buf.as_mut_ptr().cast(), &mut len) };
+        if r != 0 {
+            continue;
+        }
+        let cmd = String::from_utf16_lossy(&buf[..(len as usize / 2).saturating_sub(1)]);
+        // "C:\\osu!\\osu!.exe" "%1"
+        let exe = match cmd.strip_prefix('"') {
+            Some(rest) => rest.split('"').next().unwrap_or(""),
+            None => cmd.split_whitespace().next().unwrap_or(""),
+        };
+        if let Some(dir) = std::path::Path::new(exe).parent().filter(|d| d.is_dir()) {
+            return Some(dir.to_path_buf());
+        }
+    }
+    None
+}
+
+/// osu!stable's install folders that exist, most likely first: OSU_STABLE_DIR, the one osu!stable registered, the folder above the
+/// chosen Songs folder, and the usual places (Windows, Wine).
+pub fn stable_dirs(songs: &str) -> Vec<PathBuf> {
+    let mut c: Vec<PathBuf> = Vec::new();
+    if let Some(p) = env_path("OSU_STABLE_DIR") {
+        c.push(p);
+    }
+    #[cfg(windows)]
+    c.extend(registry_stable_dir());
+    if !songs.is_empty() {
+        c.extend(std::path::Path::new(songs).parent().map(|p| p.to_path_buf()));
+    }
+    if cfg!(windows) {
+        if let Some(l) = env_path("LOCALAPPDATA") {
+            c.push(l.join("osu!"));
+        }
+    }
+    if let Some(h) = home() {
+        for rel in [".local/share/osu-wine/osu!", ".local/share/osu-wine/OSU", "osu!", ".osu"] {
+            c.push(h.join(rel));
+        }
+    }
+    let mut out: Vec<PathBuf> = Vec::new();
+    for d in c {
+        let is_stable = d.join("osu!.exe").is_file() || d.join("Skins").is_dir() || d.join("Songs").is_dir();
+        if is_stable && !out.iter().any(|o| o == &d) {
+            out.push(d);
+        }
+    }
+    out
+}
+
+/// The Songs folder of an osu!stable install: the `BeatmapDirectory` of its `osu!.<user>.cfg` when it was moved, else `Songs`.
+pub fn stable_songs(dir: &std::path::Path) -> PathBuf {
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_lowercase();
+            if !(name.starts_with("osu!.") && name.ends_with(".cfg")) {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(e.path()) else { continue };
+            for line in text.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("BeatmapDirectory") && !v.trim().is_empty() {
+                        let p = PathBuf::from(v.trim());
+                        return if p.is_absolute() { p } else { dir.join(p) };
+                    }
+                }
+            }
+        }
+    }
+    dir.join("Songs")
+}
+
+/// osu!stable's Songs folder, if it can be found.
 pub fn default_songs() -> Option<PathBuf> {
     let mut c: Vec<PathBuf> = Vec::new();
     if let Some(p) = env_path("OSU_SONGS") {
         c.push(p);
     }
-    if cfg!(windows) {
-        if let Some(l) = env_path("LOCALAPPDATA") {
-            c.push(l.join("osu!").join("Songs"));
-        }
-    }
+    c.extend(stable_dirs("").iter().map(|d| stable_songs(d)));
     if let Some(h) = home() {
-        // Wine / osu-winello setups and a plain copy
-        for rel in [".local/share/osu-wine/osu!/Songs", ".local/share/osu-wine/OSU/Songs", "osu!/Songs", ".osu/Songs", ".local/share/osu/Songs"] {
-            c.push(h.join(rel));
-        }
+        c.push(h.join(".local/share/osu/Songs"));
     }
     c.into_iter().find(|p| p.is_dir())
 }
@@ -32,21 +106,8 @@ pub fn default_songs() -> Option<PathBuf> {
 /// The newest skin export (`.osk`) from lazer or folder in stable's Skins directory, used as a starting point for
 /// the hit sounds.
 pub fn detect_skin() -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
-    if let Some(a) = env_path("APPDATA") {
-        dirs.push(a.join("osu").join("exports"));
-    }
-    if let Some(h) = home() {
-        dirs.push(h.join(".local/share/osu/exports"));
-        dirs.push(h.join(".local/share/osu-wine/osu!/Skins"));
-    }
-    if cfg!(windows) {
-        if let Some(l) = env_path("LOCALAPPDATA") {
-            dirs.push(l.join("osu!").join("Skins"));
-        }
-    }
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
-    for d in dirs {
+    for d in skin_dirs("") {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             let p = e.path();
@@ -108,23 +169,63 @@ pub fn ensure_skin(path: &std::path::Path) -> Result<(), String> {
     }
 }
 
-/// Every skin we can find: lazer exports and stable Skins folders, newest first.
-pub fn detect_skins() -> Vec<(String, PathBuf)> {
+/// A skin of osu!lazer's database that has not been copied out yet: what has to be copied (file in lazer's store, where it goes), so
+/// it can be opened at once and copied in the background. `None` for any other skin, or one copied before.
+pub fn skin_copy_plan(path: &std::path::Path) -> Option<Vec<(PathBuf, PathBuf)>> {
+    let reg = LAZER_SKINS.lock().unwrap();
+    let (f, dir, s) = reg.iter().find(|(f, _, _)| f == path)?;
+    (!game::realm::skin_copied(f)).then(|| game::realm::skin_copy_jobs(dir, s, f))
+}
+
+/// The folders skins are kept in: lazer's exports and the Skins folder of every osu!stable install found.
+fn skin_dirs(songs: &str) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(a) = env_path("APPDATA") {
         dirs.push(a.join("osu").join("exports"));
     }
     if let Some(h) = home() {
         dirs.push(h.join(".local/share/osu/exports"));
-        dirs.push(h.join(".local/share/osu-wine/osu!/Skins"));
     }
-    if cfg!(windows) {
-        if let Some(l) = env_path("LOCALAPPDATA") {
-            dirs.push(l.join("osu!").join("Skins"));
-        }
+    dirs.extend(stable_dirs(songs).into_iter().map(|d| d.join("Skins")));
+    dirs
+}
+
+/// Where an .osk is usually saved, those of them that exist: osu!lazer's exports folder, the desktop, downloads.
+pub fn osk_places() -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    for d in [env_path("APPDATA").map(|a| a.join("osu").join("exports")), home().map(|h| h.join(".local/share/osu/exports"))].into_iter().flatten() {
+        out.push(("osu!lazer exports".to_string(), d));
     }
+    if let Some(h) = home() {
+        out.push(("Desktop".into(), h.join("Desktop")));
+        out.push(("Downloads".into(), h.join("Downloads")));
+    }
+    out.retain(|(_, p)| p.is_dir());
+    out
+}
+
+/// Where a skin of the list comes from, in a word, from where it is (no disk access): one of osu!lazer's own (copied out of its
+/// database), an export of lazer's, one of an osu!stable Skins folder, or one opened from anywhere else.
+pub fn skin_source(path: &str) -> &'static str {
+    let p = std::path::Path::new(path);
+    let name = |p: Option<&std::path::Path>| p.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+    let parent = p.parent();
+    if name(parent) == "lazer-skins" && p.starts_with(std::env::temp_dir()) {
+        "lazer"
+    } else if name(parent) == "exports" && name(parent.and_then(|q| q.parent())) == "osu" {
+        "lazer export"
+    } else if name(parent) == "skins" {
+        "stable"
+    } else {
+        "imported"
+    }
+}
+
+/// Every skin we can find: lazer's own, then lazer exports and stable Skins folders, newest first. `songs` is the chosen Songs folder
+/// (the osu!stable install above it is searched too).
+pub fn detect_skins(songs: &str) -> Vec<(String, PathBuf)> {
     let mut found: Vec<(std::time::SystemTime, String, PathBuf)> = Vec::new();
-    for d in dirs {
+    for d in skin_dirs(songs) {
         let Ok(rd) = std::fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
             let p = e.path();
@@ -191,6 +292,13 @@ pub struct Config {
     pub offset_ms: f32,
     pub cursor_scale: f32,
     pub hit_lighting: bool,
+    /// The cursor (and its trail) of the gameplay preview is drawn.
+    pub show_cursor: bool,
+    /// The skin editor keeps the picture where it is on the screen when going between a picture's 1x and @2x (the zoom doubles or
+    /// halves with it), so the two can be compared.
+    pub pair_zoom: bool,
+    /// Saving an @2x picture in the skin editor also writes its 1x (area-averaged to half the size), so the two never drift apart.
+    pub save_1x: bool,
     pub snake_in: bool,
     pub snake_out: bool,
     pub speed: f32,
@@ -199,7 +307,7 @@ pub struct Config {
     /// The motion dock: open or folded, and how tall.
     pub dock_open: bool,
     pub dock_height: f32,
-    /// How big the interface is, as a factor of the system's scaling: 0 = automatic (grows a little with the window's height).
+    /// How big the interface is, as a factor of the system's scaling (1 = 100%).
     pub ui_scale: f32,
     /// Optional CS/AR overrides and HR/HD mod previews for the live gameplay preview.
     pub cs_override_on: bool,
@@ -208,6 +316,28 @@ pub struct Config {
     pub ar_override: f32,
     pub mod_hr: bool,
     pub mod_hd: bool,
+    /// The panel on the left (the settings of the Followpoints tab and the pages of the skin editor): shown or folded away.
+    pub panel_open: bool,
+    /// The welcome card has been read and closed (it shows on the first start).
+    pub welcomed: bool,
+    /// Of a map's beatmap skin, the preview uses its slider body colour (on by default) and its own hitsounds (off by default).
+    pub map_slider_body: bool,
+    pub map_hitsounds: bool,
+    /// The size of the animation preview in the motion editor (screen pixels per pixel of the animation).
+    pub anim_zoom: f32,
+    /// How the map browser is sorted (the name of a `maps::Sort`).
+    pub map_sort: String,
+    /// The map browser's order turned round.
+    pub map_sort_reverse: bool,
+    /// The export window: the folders exported to last (newest first), and its options (remove the frames an earlier, longer
+    /// animation left behind; write the frame rate into skin.ini; open the folder afterwards).
+    pub export_recent: Vec<String>,
+    pub export_clean: bool,
+    pub export_set_fps: bool,
+    pub export_open: bool,
+    /// The same for packing a skin into an .osk: the folders packed into last, and whether the .osk is then opened in osu!.
+    pub osk_recent: Vec<String>,
+    pub osk_import: bool,
 }
 
 impl Default for Config {
@@ -223,19 +353,36 @@ impl Default for Config {
             offset_ms: 0.0,
             cursor_scale: 1.0,
             hit_lighting: false,
+            show_cursor: true,
+            pair_zoom: true,
+            save_1x: true,
             snake_in: true,
             snake_out: true,
             speed: 1.0,
             library: "auto".into(),
-            dock_open: true,
+            // a first start shows the gameplay and the settings; the motion editor is one click away
+            dock_open: false,
             dock_height: 360.0,
-            ui_scale: 0.0,
+            ui_scale: 1.0,
             cs_override_on: false,
             cs_override: 4.0,
             ar_override_on: false,
             ar_override: 9.0,
             mod_hr: false,
             mod_hd: false,
+            panel_open: true,
+            welcomed: false,
+            map_slider_body: true,
+            map_hitsounds: false,
+            anim_zoom: 1.0,
+            map_sort: "title".into(),
+            map_sort_reverse: false,
+            export_recent: Vec::new(),
+            export_clean: true,
+            export_set_fps: false,
+            export_open: false,
+            osk_recent: Vec::new(),
+            osk_import: false,
         }
     }
 }
@@ -243,6 +390,10 @@ impl Default for Config {
 impl Config {
     pub fn load() -> Config {
         let mut c = Config::default();
+        // tests start from the defaults, whatever the real configuration holds
+        if cfg!(test) {
+            return c;
+        }
         let Some(text) = config_file().and_then(|f| std::fs::read_to_string(f).ok()) else { return c };
         let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return c };
         let s = |k: &str, d: &mut String| {
@@ -268,6 +419,11 @@ impl Config {
         if let Some(x) = v.get("cursor_scale").and_then(|x| x.as_f64()) {
             c.cursor_scale = (x as f32).clamp(0.3, 3.0);
         }
+        for (k, d) in [("show_cursor", &mut c.show_cursor), ("pair_zoom", &mut c.pair_zoom), ("save_1x", &mut c.save_1x)] {
+            if let Some(b) = v.get(k).and_then(|x| x.as_bool()) {
+                *d = b;
+            }
+        }
         if let Some(b) = v.get("hit_lighting").and_then(|x| x.as_bool()) {
             c.hit_lighting = b;
         }
@@ -283,11 +439,32 @@ impl Config {
         if let Some(b) = v.get("dock_open").and_then(|x| x.as_bool()) {
             c.dock_open = b;
         }
+        if let Some(b) = v.get("panel_open").and_then(|x| x.as_bool()) {
+            c.panel_open = b;
+        }
+        if let Some(b) = v.get("map_slider_body").and_then(|x| x.as_bool()) {
+            c.map_slider_body = b;
+        }
+        if let Some(b) = v.get("map_hitsounds").and_then(|x| x.as_bool()) {
+            c.map_hitsounds = b;
+        }
+        if let Some(x) = v.get("map_sort").and_then(|x| x.as_str()) {
+            c.map_sort = x.to_string();
+        }
+        if let Some(b) = v.get("map_sort_reverse").and_then(|x| x.as_bool()) {
+            c.map_sort_reverse = b;
+        }
+        if let Some(x) = v.get("anim_zoom").and_then(|x| x.as_f64()) {
+            c.anim_zoom = (x as f32).clamp(0.25, 16.0);
+        }
+        // a config from before the welcome card existed belongs to someone who already knows their way around
+        c.welcomed = v.get("welcomed").and_then(|x| x.as_bool()).unwrap_or(true);
         if let Some(x) = v.get("dock_height").and_then(|x| x.as_f64()) {
             c.dock_height = (x as f32).clamp(300.0, 900.0);
         }
         if let Some(x) = v.get("ui_scale").and_then(|x| x.as_f64()) {
-            c.ui_scale = if x >= 0.5 { (x as f32).clamp(0.5, 2.5) } else { 0.0 };
+            // (below 0.5 is the automatic size of older versions)
+            c.ui_scale = if x >= 0.5 { ((x as f32).clamp(0.5, 2.0) * 10.0).round() / 10.0 } else { 1.0 };
         }
         if let Some(b) = v.get("cs_override_on").and_then(|x| x.as_bool()) {
             c.cs_override_on = b;
@@ -307,6 +484,16 @@ impl Config {
         if let Some(b) = v.get("mod_hd").and_then(|x| x.as_bool()) {
             c.mod_hd = b;
         }
+        for (k, d) in [("export_recent", &mut c.export_recent), ("osk_recent", &mut c.osk_recent)] {
+            if let Some(a) = v.get(k).and_then(|x| x.as_array()) {
+                *d = a.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+            }
+        }
+        for (k, d) in [("export_clean", &mut c.export_clean), ("export_set_fps", &mut c.export_set_fps), ("export_open", &mut c.export_open), ("osk_import", &mut c.osk_import)] {
+            if let Some(b) = v.get(k).and_then(|x| x.as_bool()) {
+                *d = b;
+            }
+        }
         c
     }
 
@@ -319,7 +506,7 @@ impl Config {
         if let Some(d) = f.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        let v = serde_json::json!({ "settings": self.settings, "skin": self.skin, "sound_skin": self.sound_skin, "map": self.map, "songs": self.songs, "volume": self.volume, "muted": self.muted, "offset_ms": self.offset_ms, "cursor_scale": self.cursor_scale, "hit_lighting": self.hit_lighting, "snake_in": self.snake_in, "snake_out": self.snake_out, "speed": self.speed, "library": self.library, "dock_open": self.dock_open, "dock_height": self.dock_height, "ui_scale": self.ui_scale, "cs_override_on": self.cs_override_on, "cs_override": self.cs_override, "ar_override_on": self.ar_override_on, "ar_override": self.ar_override, "mod_hr": self.mod_hr, "mod_hd": self.mod_hd });
+        let v = serde_json::json!({ "settings": self.settings, "skin": self.skin, "sound_skin": self.sound_skin, "map": self.map, "songs": self.songs, "volume": self.volume, "muted": self.muted, "offset_ms": self.offset_ms, "cursor_scale": self.cursor_scale, "show_cursor": self.show_cursor, "hit_lighting": self.hit_lighting, "snake_in": self.snake_in, "snake_out": self.snake_out, "speed": self.speed, "library": self.library, "dock_open": self.dock_open, "dock_height": self.dock_height, "ui_scale": self.ui_scale, "cs_override_on": self.cs_override_on, "cs_override": self.cs_override, "ar_override_on": self.ar_override_on, "ar_override": self.ar_override, "mod_hr": self.mod_hr, "mod_hd": self.mod_hd, "panel_open": self.panel_open, "welcomed": self.welcomed, "map_slider_body": self.map_slider_body, "map_hitsounds": self.map_hitsounds, "anim_zoom": self.anim_zoom, "map_sort": self.map_sort, "map_sort_reverse": self.map_sort_reverse, "export_recent": self.export_recent, "export_clean": self.export_clean, "export_set_fps": self.export_set_fps, "export_open": self.export_open, "osk_recent": self.osk_recent, "osk_import": self.osk_import, "pair_zoom": self.pair_zoom, "save_1x": self.save_1x });
         let _ = std::fs::write(f, serde_json::to_string_pretty(&v).unwrap_or_default());
     }
 }
@@ -329,7 +516,7 @@ mod lazer_skin_tests {
     #[test]
     #[ignore]
     fn lists_and_copies_the_cerkie_skin() {
-        let skins = super::detect_skins();
+        let skins = super::detect_skins("");
         let (label, path) = skins.iter().find(|(l, _)| l.starts_with("Cerkie lazer (may 2026) (osu!lazer)")).expect("skin in the list").clone();
         println!("{label} -> {}", path.display());
         super::ensure_skin(&path).expect("copied");

@@ -46,6 +46,15 @@ pub fn darken(c: Color32, amount: f32) -> Color32 {
     Color32::from_rgb(f(c.r()), f(c.g()), f(c.b()))
 }
 
+/// Makes the next panel slide (`egui::Panel::show_collapsible`) take `secs`: the time egui animates with is set for it and handed back by
+/// the returned function, which the panel's contents call first (and the caller calls again after it, for when the panel is closed).
+pub fn slide_time(ctx: &egui::Context, secs: f32) -> impl Fn() + Clone {
+    let before = ctx.global_style().animation_time;
+    ctx.global_style_mut(|s| s.animation_time = secs);
+    let ctx = ctx.clone();
+    move || ctx.global_style_mut(|s| s.animation_time = before)
+}
+
 pub fn ease(ui: &Ui, id: Id, target: bool) -> f32 {
     ui.ctx().animate_bool_with_time_and_easing(id, target, 0.25, easing::cubic_out)
 }
@@ -189,8 +198,19 @@ pub fn icon_glyph(p: &egui::Painter, c: Pos2, which: usize, col: Color32) {
 pub fn search_box(ui: &mut Ui, rect: Rect, text: &mut String) -> Response {
     ui.painter().rect_filled(rect, 0.0, Color32::from_black_alpha(46));
     ui.painter().line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, Color32::from_white_alpha(10)));
-    let edit_rect = Rect::from_min_max(rect.left_top() + Vec2::new(20.0, 14.0), rect.right_bottom() - Vec2::new(56.0, 14.0));
-    let resp = put_free(ui, edit_rect, egui::TextEdit::singleline(text).hint_text(RichText::new("type to search").color(LIGHT3).size(20.0)).frame(egui::Frame::NONE).desired_width(edit_rect.width()).font(FontId::new(20.0, FontFamily::Proportional)).text_color(CONTENT1).margin(egui::Margin::ZERO));
+    search_edit(ui, rect, text, "type to search", 20.0, 20.0)
+}
+
+/// A search field with rounded corners, for a window (the hint says what can be searched).
+pub fn search_field(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str) -> Response {
+    ui.painter().rect_filled(rect, CornerRadius::same(8), Color32::from_black_alpha(46));
+    ui.painter().rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, Color32::from_white_alpha(12)), egui::StrokeKind::Inside);
+    search_edit(ui, rect, text, hint, 16.0, 14.0)
+}
+
+fn search_edit(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, size: f32, inset: f32) -> Response {
+    let edit_rect = Rect::from_min_max(Pos2::new(rect.left() + inset, rect.center().y - size * 0.62), Pos2::new(rect.right() - 56.0, rect.center().y + size * 0.62));
+    let resp = put_free(ui, edit_rect, egui::TextEdit::singleline(text).hint_text(RichText::new(hint).color(LIGHT3).size(size)).frame(egui::Frame::NONE).desired_width(edit_rect.width()).font(FontId::new(size, FontFamily::Proportional)).text_color(CONTENT1).margin(egui::Margin::ZERO));
     if (resp.has_focus() || resp.lost_focus()) && !text.is_empty() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
         text.clear();
     }
@@ -356,6 +376,23 @@ pub fn text_row_pad(ui: &mut Ui, id: &str, caption_text: &str, buf: &mut String,
 
 /// A caption and the current choice, a chevron, and a list that opens below. Returns the index picked.
 pub fn dropdown_row(ui: &mut Ui, id: &str, caption_text: &str, current: &str, items: &[String]) -> Option<usize> {
+    match dropdown_row_tagged(ui, id, caption_text, current, "", items, &[], None) {
+        Some(Picked::Item(i)) => Some(i),
+        _ => None,
+    }
+}
+
+/// What was done with a `dropdown_row_tagged`.
+pub enum Picked {
+    Item(usize),
+    /// Its clear button (an x by the chevron) was clicked.
+    Clear,
+}
+
+/// `dropdown_row` with a small tag at the right of every item (and of the current choice): where it comes from, say. With `clear`
+/// (its tip), a small x by the chevron clears the choice.
+#[allow(clippy::too_many_arguments)]
+pub fn dropdown_row_tagged(ui: &mut Ui, id: &str, caption_text: &str, current: &str, current_tag: &str, items: &[String], tags: &[&str], clear: Option<&str>) -> Option<Picked> {
     let rid = ui.scope_id().with(id);
     let width = ui.available_width() - 22.0;
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 54.0 + ROW_GAP), Sense::click());
@@ -367,15 +404,39 @@ pub fn dropdown_row(ui: &mut Ui, id: &str, caption_text: &str, current: &str, it
     let cap = fit_text(ui.painter(), caption_text, &cap_font, (rect.width() - 2.0 * PAD - 26.0).max(20.0));
     ui.painter().text(rect.min + Vec2::new(PAD, PAD - 1.0), Align2::LEFT_TOP, cap, cap_font, CONTENT2);
     let label_font = FontId::new(16.0, FontFamily::Proportional);
-    let label = fit_text(ui.painter(), current, &label_font, rect.width() - 2.0 * PAD - 26.0);
+    let tag_font = FontId::new(12.0, semibold());
+    let tag_w = |ui: &Ui, t: &str| if t.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(t.to_string(), tag_font.clone(), LIGHT3).size().x + 12.0 };
+    let clear_w = if clear.is_some() { 30.0 } else { 0.0 };
+    let cur_tag_w = tag_w(ui, current_tag);
+    let label = fit_text(ui.painter(), current, &label_font, rect.width() - 2.0 * PAD - 26.0 - cur_tag_w - clear_w);
     ui.painter().text(rect.min + Vec2::new(PAD, PAD + 17.0), Align2::LEFT_TOP, label, label_font, CONTENT1);
+    if !current_tag.is_empty() {
+        ui.painter().text(Pos2::new(rect.right() - PAD - 26.0 - clear_w, rect.min.y + PAD + 26.0), Align2::RIGHT_CENTER, current_tag, tag_font.clone(), LIGHT3);
+    }
+    let mut picked = None;
+    if let Some(tip) = clear {
+        // (added after the row, so it is the one under the pointer)
+        let r = Rect::from_center_size(Pos2::new(rect.right() - PAD - 8.0 - 30.0, rect.center().y), Vec2::splat(26.0));
+        let cr = ui.interact(r, rid.with("clear"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+        let h = ease(ui, cr.id.with("h"), cr.hovered());
+        if h > 0.01 {
+            ui.painter().rect_filled(r, CornerRadius::same(6), Color32::from_white_alpha((h * 26.0) as u8));
+        }
+        let col = lerp_c(LIGHT3, CONTENT1, h);
+        let c = r.center();
+        for d in [Vec2::new(4.5, 4.5), Vec2::new(4.5, -4.5)] {
+            ui.painter().line_segment([c - d, c + d], Stroke::new(1.8, col));
+        }
+        if cr.clicked() {
+            picked = Some(Picked::Clear);
+        }
+    }
     // the chevron turns over while the list is open
     let t = ease(ui, rid.with("chev"), open);
     let c = Pos2::new(rect.right() - PAD - 8.0, rect.center().y);
     let s = 1.0 - 2.0 * t;
     ui.painter().add(Shape::line(vec![c + Vec2::new(-6.0, -3.0 * s), c + Vec2::new(0.0, 3.0 * s), c + Vec2::new(6.0, -3.0 * s)], Stroke::new(2.0, CONTENT1)));
     bg_end(ui, bg, rect, rid, resp.hovered(), open, false);
-    let mut picked = None;
     egui::Popup::menu(&resp).width(rect.width()).gap(2.0).show(|ui| {
         ui.set_min_width(rect.width());
         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
@@ -386,14 +447,18 @@ pub fn dropdown_row(ui: &mut Ui, id: &str, caption_text: &str, current: &str, it
                     ui.painter().rect_filled(r, CornerRadius::same(4), DARK3);
                 }
                 let item_font = FontId::new(16.0, FontFamily::Proportional);
-                let shown = fit_text(ui.painter(), it, &item_font, r.width() - 20.0);
+                let tag = tags.get(i).copied().unwrap_or("");
+                let shown = fit_text(ui.painter(), it, &item_font, r.width() - 20.0 - tag_w(ui, tag));
                 let long = shown != *it;
                 ui.painter().text(r.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, shown, item_font, if sel { HIGHLIGHT1 } else { CONTENT1 });
+                if !tag.is_empty() {
+                    ui.painter().text(r.right_center() - Vec2::new(10.0, 0.0), Align2::RIGHT_CENTER, tag, tag_font.clone(), LIGHT3);
+                }
                 if long {
                     ir.clone().on_hover_text(it);
                 }
                 if ir.clicked() {
-                    picked = Some(i);
+                    picked = Some(Picked::Item(i));
                     ui.close();
                 }
             }
@@ -471,7 +536,9 @@ pub fn switch_row(ui: &mut Ui, id: &str, label: &str, on: &mut bool) -> bool {
 
 /// Compact sibling of the settings slider for the transport bar and animation scrub: a rounded track, purple fill clipped to the
 /// bar shape, and an internal slim off-white pill marker kept clear of both ends. Returns the marker's x position.
-pub fn mini_track(ui: &Ui, id: &str, area: Rect, f: f32, hot: bool) -> f32 {
+/// `end_zone`: over the last part of the bar (a fraction of it: 0.06 as in the settings sliders, less on a long seek bar) the fill
+/// grows from the marker to the end of the bar; at 0 there is no fill.
+pub fn mini_track(ui: &Ui, id: &str, area: Rect, f: f32, hot: bool, end_zone: f32) -> f32 {
     let f = f.clamp(0.0, 1.0);
     let h = ease(ui, ui.scope_id().with(("mt", id)), hot);
     let bar_h = area.height().min(16.0).max(12.0);
@@ -485,8 +552,8 @@ pub fn mini_track(ui: &Ui, id: &str, area: Rect, f: f32, hot: bool) -> f32 {
     let travel = (bar.width() - room).max(1.0);
     let x = bar.left() + room * 0.5 + travel * f;
     let fill_col = lerp_c(Color32::from_rgb(0x5e, 0x45, 0xc4), Color32::from_rgb(0x74, 0x5a, 0xe4), h);
-    let full = ((f - 0.94) / 0.06).clamp(0.0, 1.0);
-    let fill_end = x + (bar.right() - x) * full;
+    let zone = end_zone.clamp(1e-3, 1.0);
+    let fill_end = x + (bar.right() - x) * ((f - (1.0 - zone)) / zone).clamp(0.0, 1.0);
     let vis = ui.ctx().animate_bool_with_time(ui.scope_id().with(("mt-vis", id)), f > 1e-4, 0.10);
     if vis > 0.01 {
         let opacity = (0.75 + 0.25 * f) * vis;
@@ -517,6 +584,23 @@ pub fn pill_resp(ui: &mut Ui, r: Rect, id: &str, label: &str, on: bool, enabled:
     ui.painter().rect_filled(r, CornerRadius::same(5), bg);
     ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::new(13.5, semibold()), fg);
     resp
+}
+
+/// A pill that opens a menu: what is chosen now, and a chevron (the menu is shown with `egui::Popup::menu` on the response).
+pub fn menu_chip(ui: &mut Ui, r: Rect, id: &str, label: &str, tip: &str) -> Response {
+    let resp = ui.interact(r, ui.scope_id().with(("chip", id)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
+    let hov = ease(ui, resp.id.with("h"), resp.hovered());
+    ui.painter().rect_filled(r, CornerRadius::same(5), lerp_c(BACKGROUND6, DARK3, hov));
+    let fg = lerp_c(LIGHT1, CONTENT1, hov);
+    ui.painter().text(Pos2::new(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, label, FontId::new(13.5, semibold()), fg);
+    let c = Pos2::new(r.right() - 12.0, r.center().y + 0.5);
+    ui.painter().add(Shape::line(vec![c + Vec2::new(-3.5, -2.0), c + Vec2::new(0.0, 2.0), c + Vec2::new(3.5, -2.0)], Stroke::new(1.6, fg)));
+    resp
+}
+
+/// How wide a `menu_chip` with this label is.
+pub fn menu_chip_width(ui: &Ui, label: &str) -> f32 {
+    ui.painter().layout_no_wrap(label.to_string(), FontId::new(13.5, semibold()), CONTENT1).size().x + 34.0
 }
 
 pub fn pill(ui: &mut Ui, r: Rect, id: &str, label: &str, on: bool, enabled: bool, tip: &str) -> bool {

@@ -31,75 +31,57 @@ impl Target {
     }
 }
 
-/// An edge detector (vsmasktools).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// An edge detector (vsmasktools): the one vs-jetpack uses by default for each job. (Saved edits that named one, or one of the four
+/// that were removed, load without it.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Edge {
-    Sobel,
+    /// vsmasktools' edge functions and vsaa.
     Prewitt,
-    Scharr,
-    Kirsch,
+    /// `fine_dehalo`.
     Robinson3,
-    Robinson5,
 }
 
-impl Edge {
-    pub const ALL: [Edge; 6] = [Edge::Robinson3, Edge::Prewitt, Edge::Sobel, Edge::Scharr, Edge::Kirsch, Edge::Robinson5];
-    pub fn name(self) -> &'static str {
-        match self {
-            Edge::Sobel => "Sobel",
-            Edge::Prewitt => "Prewitt",
-            Edge::Scharr => "Scharr",
-            Edge::Kirsch => "Kirsch",
-            Edge::Robinson3 => "Robinson3",
-            Edge::Robinson5 => "Robinson5",
-        }
-    }
-}
-
-/// Luma scaling, after adaptivegrain (used by vodesfunc's `adaptive_grain`): how much of a filter is applied depends on the brightness of the
-/// pixel. The weight is `(1 - f(luma))^e`, with the polynomial `f` of adaptivegrain: 1 in the dark, falling to 0 in the light. Banding and
-/// noise show in the dark parts, where there is less to work with, so a positive value applies the filter there and barely at all in the light.
+/// Luma scaling, after vsmasktools' `adg_mask` (the mask of vsdeband's `Grainer(luma_scaling=...)`; vodesfunc's adaptive grain, which
+/// this first followed, is deprecated for it): how much of a filter or of the grain is applied depends on the brightness of the pixel.
+/// The weight is `(1 - f(luma))^e`, with adaptivegrain's polynomial `f` (0 in the dark, 1 in the light). `adg_mask` takes
+/// `e = avg² * s` with `avg` the average brightness of a video frame; a skin element is no frame (over black it is mostly faint or
+/// empty: a cursor trail averages 0.11, which made 20 act like 0.2, and its inverse 0.89, which took everything away), so `e` is what
+/// `adg_mask` gives a frame of middle brightness (average 0.5): `s / 4`. A positive `s` applies it in the dark and barely in the light.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LumaScale {
-    /// The exponent `e` (adaptivegrain's `luma_scaling`): larger = the weight falls off faster towards the light. 0 = off (the filter is applied
-    /// everywhere equally). Negative: the same for the bright parts instead (vodesfunc inverts the picture first).
+    /// `luma_scaling`: larger = the weight falls off faster towards the light. 0 = off (the filter is applied everywhere equally).
+    /// Negative: the same for the bright parts instead (the picture is inverted first, as `adg_mask` does).
     pub scaling: f32,
-    /// Multiply `e` by the square of the average brightness of the picture, as adaptivegrain does (dark pictures then get it more evenly).
-    pub by_average: bool,
 }
 
 impl LumaScale {
     pub fn off() -> LumaScale {
-        LumaScale { scaling: 0.0, by_average: false }
+        LumaScale { scaling: 0.0 }
     }
 }
 
 /// The weight of adaptivegrain's mask for a brightness `x` (0 to 1) and exponent `e`.
 pub fn luma_weight(x: f32, e: f32) -> f32 {
-    let x = x.clamp(0.0, 1.0);
+    let x = x.clamp(0.0, 0.999);
     let f = x * (1.124 + x * (-9.466 + x * (36.624 + x * (-45.47 + x * 18.188))));
     (1.0 - f).clamp(0.0, 1.0).powf(e)
 }
 
-/// The weight of every pixel of a picture (0 to 1; all 1 when the scaling is off). Brightness is that of the colour as it looks over black.
+/// The weight of every pixel of a picture (0 to 1; all 1 when the scaling is off). Brightness is that of the colour as it looks over
+/// black.
 pub fn luma_weights(src: &Img, l: &LumaScale) -> Vec<f32> {
     if l.scaling == 0.0 {
         return vec![1.0; src.px.len()];
     }
     let invert = l.scaling < 0.0;
-    let lum = |p: &[f32; 4]| {
-        let y = (p[0] * LUMA[0] + p[1] * LUMA[1] + p[2] * LUMA[2]).clamp(0.0, 1.0);
-        if invert { 1.0 - y } else { y }
-    };
-    let e = if l.by_average {
-        // the average over what is visible: a picture that is mostly empty would otherwise count as dark
-        let seen: Vec<f32> = src.px.iter().filter(|p| p[3] > 1.0 / 255.0).map(lum).collect();
-        let avg = if seen.is_empty() { 0.0 } else { seen.iter().sum::<f32>() / seen.len() as f32 };
-        avg * avg * l.scaling.abs()
-    } else {
-        l.scaling.abs()
-    };
-    src.px.par_iter().map(|p| luma_weight(lum(p), e)).collect()
+    let e = l.scaling.abs() * 0.25;
+    src.px
+        .par_iter()
+        .map(|p| {
+            let y = (p[0] * LUMA[0] + p[1] * LUMA[1] + p[2] * LUMA[2]).clamp(0.0, 1.0);
+            luma_weight(if invert { 1.0 - y } else { y }, e)
+        })
+        .collect()
 }
 
 /// The weights (0 to 1) of an edge mask for a whole picture, made from its brightness and its alpha (all 1 when the mask is off).
@@ -131,11 +113,11 @@ pub fn merge_weighted(src: &Img, filtered: &Img, w: &[f32]) -> Img {
     Img { w: src.w, h: src.h, px }
 }
 
-/// Limits a filter to where it is wanted: near edges (halos, aliasing) or, inverted, away from them (noise).
+/// Limits a filter to where it is wanted: near edges (halos, aliasing) or, inverted, away from them (noise). The edges are found with
+/// Prewitt, vs-jetpack's default for edge masks.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Mask {
     pub enabled: bool,
-    pub edge: Edge,
     /// Edges weaker than this (0 to 255) are not counted.
     pub threshold: f32,
     /// How many pixels the edges are grown by.
@@ -152,7 +134,7 @@ pub struct Mask {
 
 impl Mask {
     pub fn off() -> Mask {
-        Mask { enabled: false, edge: Edge::Prewitt, threshold: 60.0, grow: 2, soften: 1, invert: false, show: false, luma: LumaScale::off() }
+        Mask { enabled: false, threshold: 60.0, grow: 2, soften: 1, invert: false, show: false, luma: LumaScale::off() }
     }
 }
 
@@ -171,10 +153,9 @@ pub struct Dehalo {
     pub darkstr: f32,
     pub brightstr: f32,
     pub iterations: u8,
-    // fine_dehalo
+    // fine_dehalo (its edge mask is Robinson3, as there)
     pub rx: u8,
     pub ry: u8,
-    pub edge: Edge,
     pub thmi: f32,
     pub thma: f32,
     pub thlimi: f32,
@@ -187,7 +168,7 @@ pub struct Dehalo {
 
 impl Default for Dehalo {
     fn default() -> Dehalo {
-        Dehalo { fine: true, blur: 1.4, lowsens: 50.0, highsens: 50.0, ss: 1.5, darkstr: 0.0, brightstr: 1.0, iterations: 1, rx: 2, ry: 2, edge: Edge::Robinson3, thmi: 80.0, thma: 128.0, thlimi: 50.0, thlima: 100.0, exclude: true, edgeproc: 0.0, target: Target::Both, mask: Mask::off() }
+        Dehalo { fine: true, blur: 1.4, lowsens: 50.0, highsens: 50.0, ss: 1.5, darkstr: 0.0, brightstr: 1.0, iterations: 1, rx: 2, ry: 2, thmi: 80.0, thma: 128.0, thlimi: 50.0, thlima: 100.0, exclude: true, edgeproc: 0.0, target: Target::Both, mask: Mask::off() }
     }
 }
 
@@ -636,17 +617,6 @@ fn median3(a: f32, b: f32, c: f32) -> f32 {
 
 // ------------------------------------------------------------------------------------------------------------------------- masks
 const ROB3: [[f32; 9]; 4] = [[1., 1., 1., 0., 0., 0., -1., -1., -1.], [1., 1., 0., 1., 0., -1., 0., -1., -1.], [1., 0., -1., 1., 0., -1., 1., 0., -1.], [0., -1., -1., 1., 0., -1., 1., 1., 0.]];
-const ROB5: [[f32; 9]; 4] = [[1., 2., 1., 0., 0., 0., -1., -2., -1.], [2., 1., 0., 1., 0., -1., 0., -1., -2.], [1., 0., -1., 2., 0., -2., 1., 0., -1.], [0., -1., -2., 1., 0., -1., 2., 1., 0.]];
-const KIRSCH: [[f32; 9]; 8] = [
-    [5., 5., 5., -3., 0., -3., -3., -3., -3.],
-    [5., 5., -3., 5., 0., -3., -3., -3., -3.],
-    [5., -3., -3., 5., 0., -3., 5., -3., -3.],
-    [-3., -3., -3., 5., 0., -3., 5., 5., -3.],
-    [-3., -3., -3., -3., 0., -3., 5., 5., 5.],
-    [-3., -3., -3., -3., 0., 5., -3., 5., 5.],
-    [-3., -3., 5., -3., 0., 5., -3., -3., 5.],
-    [-3., 5., 5., -3., 0., 5., -3., -3., -3.],
-];
 
 #[inline(always)]
 fn dot9(n: &[f32; 9], k: &[f32; 9]) -> f32 {
@@ -693,12 +663,8 @@ pub fn edge_mask(p: &Plane, kind: Edge) -> Plane {
         })
     };
     match kind {
-        Edge::Sobel => pair([1., 0., -1., 2., 0., -2., 1., 0., -1.], [1., 2., 1., 0., 0., 0., -1., -2., -1.], 1.0),
         Edge::Prewitt => pair([1., 0., -1., 1., 0., -1., 1., 0., -1.], [1., 1., 1., 0., 0., 0., -1., -1., -1.], 1.0),
-        Edge::Scharr => pair([-3., 0., 3., -10., 0., 10., -3., 0., 3.], [-3., -10., -3., 0., 0., 0., 3., 10., 3.], 3.0),
-        Edge::Kirsch => compass(&KIRSCH),
         Edge::Robinson3 => compass(&ROB3),
-        Edge::Robinson5 => compass(&ROB5),
     }
 }
 
@@ -707,7 +673,7 @@ fn build_mask(planes: &[&Plane], m: &Mask) -> Plane {
     let (w, h) = (planes[0].w, planes[0].h);
     let mut edges = Plane::new(w, h);
     for p in planes {
-        edges = edges.zip(&edge_mask(p, m.edge), f32::max);
+        edges = edges.zip(&edge_mask(p, Edge::Prewitt), f32::max);
     }
     let mut mask = binarize(&edges, m.threshold);
     for _ in 0..m.grow {
@@ -770,7 +736,7 @@ fn dehalo_alpha(src: &Plane, o: &Dehalo, rounds: usize) -> Plane {
 
 /// The mask of `fine_dehalo` (vsdehalo.FineDehalo.Masks): where halos are, without the lines and details next to them.
 fn fine_dehalo_mask(y: &Plane, o: &Dehalo) -> Plane {
-    let edges = edge_mask(y, o.edge);
+    let edges = edge_mask(y, Edge::Robinson3);
     let scale = |v: f32, lo: f32, hi: f32| ((v - lo) / (hi - lo).max(1e-3) * 255.0).clamp(0.0, 255.0);
     let strong = edges.map(|v| scale(v, o.thmi, o.thma));
     let (rx, ry) = (o.rx as usize, o.ry as usize);
@@ -1276,9 +1242,21 @@ mod tests {
         let mut im = Img::new(2, 1);
         im.px[0] = [0.05, 0.05, 0.05, 1.0];
         im.px[1] = [0.9, 0.9, 0.9, 1.0];
-        let pos = luma_weights(&im, &LumaScale { scaling: 6.0, by_average: false });
-        let neg = luma_weights(&im, &LumaScale { scaling: -6.0, by_average: false });
-        assert!(pos[0] > 0.3 && pos[1] < 0.01 && neg[1] > 0.3 && neg[0] < 0.01);
+        let pos = luma_weights(&im, &LumaScale { scaling: 20.0 });
+        let neg = luma_weights(&im, &LumaScale { scaling: -20.0 });
+        assert!(pos[0] > 0.3 && pos[1] < 0.01 && neg[1] > 0.3 && neg[0] < 0.01, "{pos:?} {neg:?}");
         assert_eq!(luma_weights(&im, &LumaScale::off()), vec![1.0, 1.0]);
+        // a mostly dark picture (a glow fading out over black) still gets a falloff from its dark parts to its bright middle, at any
+        // strength, and the other way round with a negative one: no all-or-nothing
+        let mut glow = Img::new(10, 1);
+        for (i, p) in glow.px.iter_mut().enumerate() {
+            let v = if i == 0 { 0.5 } else { 0.01 };
+            *p = [v, v, v, 1.0];
+        }
+        for s in [2.0f32, 8.0, 20.0] {
+            let (pos, neg) = (luma_weights(&glow, &LumaScale { scaling: s }), luma_weights(&glow, &LumaScale { scaling: -s }));
+            assert!(pos[1] > 0.9 && pos[0] < 0.75 && pos[0] > 0.0, "{s}: {pos:?}");
+            assert!(neg[0] > neg[1] && neg[1] < 0.3, "{s}: {neg:?}");
+        }
     }
 }

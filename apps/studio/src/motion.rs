@@ -312,11 +312,12 @@ pub fn dock(root: &mut Ui, st: &mut Studio) {
             let full = ui.max_rect();
             ui.painter().line_segment([full.left_top(), full.right_top()], Stroke::new(1.0, Color32::from_white_alpha(14)));
             ui.painter().text(Pos2::new(full.left() + 16.0, full.center().y), Align2::LEFT_CENTER, "Motion", FontId::new(17.0, crate::theme::bold()), CONTENT1);
+            crate::tour::help_button(ui, Rect::from_center_size(Pos2::new(full.left() + 90.0, full.center().y), Vec2::splat(20.0)), st, crate::tour::Which::Motion, "How the Motion editor works (a short tour)");
             let sub_font = font(12.5);
-            let sub_w = (full.right() - 56.0 - (full.left() + 100.0)).max(0.0);
+            let sub_w = (full.right() - 56.0 - (full.left() + 112.0)).max(0.0);
             if sub_w > 40.0 {
-                let sub = crate::theme::fit_text(ui.painter(), "curves, keys and the animation preview", &sub_font, sub_w);
-                ui.painter().text(Pos2::new(full.left() + 100.0, full.center().y), Align2::LEFT_CENTER, sub, sub_font, LIGHT3);
+                let sub = crate::theme::fit_text(ui.painter(), "open it to fine-tune the animation with keyframes and curves", &sub_font, sub_w);
+                ui.painter().text(Pos2::new(full.left() + 112.0, full.center().y), Align2::LEFT_CENTER, sub, sub_font, LIGHT3);
             }
             if fold_button(ui, Rect::from_center_size(Pos2::new(full.right() - 28.0, full.center().y), Vec2::new(34.0, 28.0)), false) && !too_short {
                 st.motion.open = true;
@@ -389,6 +390,7 @@ fn editor(ui: &mut Ui, st: &mut Studio, full: Rect) {
         ui.painter().line_segment([col.left_top(), col.left_bottom()], Stroke::new(1.0, Color32::from_white_alpha(10)));
         crate::ui::anim_card(&ctx_e, ui, st, origin);
         right = col.left();
+        crate::tour::anchor(ui.ctx(), "m-card", col);
     }
     let head_tau = playhead(st);
     if let Some(t) = head_tau {
@@ -408,6 +410,9 @@ fn editor(ui: &mut Ui, st: &mut Studio, full: Rect) {
     let p = ui.painter().clone();
     p.rect_filled(list, CornerRadius::ZERO, BACKGROUND6);
     p.line_segment([list.right_top(), list.right_bottom()], Stroke::new(1.0, Color32::from_white_alpha(10)));
+    for (name, r) in [("m-head", head), ("m-lanes", list), ("m-plot", Rect::from_min_max(main.min, Pos2::new(main.right(), strip.top() - 2.0))), ("m-strip", strip)] {
+        crate::tour::anchor(ui.ctx(), name, r);
+    }
 
     if main.width() < 320.0 || full.height() < 220.0 {
         header(ui, st, head, total, (0.0, total));
@@ -780,6 +785,7 @@ fn pill_resp(ui: &mut Ui, r: Rect, label: &str, on: bool, tip: &str) -> egui::Re
 fn header(ui: &mut Ui, st: &mut Studio, head: Rect, total: f32, view: (f32, f32)) {
     let p = ui.painter().clone();
     p.text(Pos2::new(head.left() + 16.0, head.center().y), Align2::LEFT_CENTER, "Motion", FontId::new(17.0, crate::theme::bold()), CONTENT1);
+    crate::tour::help_button(ui, Rect::from_center_size(Pos2::new(head.left() + 90.0, head.center().y), Vec2::splat(20.0)), st, crate::tour::Which::Motion, "How the Motion editor works (a short tour)");
 
     // on the right: the fold arrow, and the current time (type a number to move the playhead there)
     if fold_button(ui, Rect::from_center_size(Pos2::new(head.right() - 24.0, head.center().y), Vec2::new(34.0, 28.0)), true) {
@@ -1886,6 +1892,7 @@ mod tests {
 
     fn studio() -> Studio {
         let mut st = Studio::new(egui::Context::default());
+        st.motion.open = true; // the editor these tests are about (a first start has it folded)
         st.settings = engine::presets::default_settings();
         st.settings["props"]["x"] = json!([[0, 0.0, "linear"], [100, 1.0, "linear"], [200, 0.5, "linear"], ["end", 0.0, "linear"]]);
         st.motion.prop = 0;

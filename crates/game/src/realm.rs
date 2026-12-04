@@ -66,6 +66,22 @@ impl Realm {
         (0..h.size).map(|i| self.at(r, &h, i, false)).collect()
     }
 
+    /// The values of a double column leaf (eight bytes each, little-endian).
+    fn doubles(&self, r: usize) -> R<Vec<f64>> {
+        let h = self.hdr(r)?;
+        let b = self.d.get(r + 8..r + 8 + h.size * 8).ok_or("short doubles")?;
+        Ok(b.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect())
+    }
+
+    /// The values of a timestamp column leaf, as Unix seconds: an array of the seconds (whose first entry is the value that
+    /// stands for null) and one of the nanoseconds.
+    fn timestamps(&self, r: usize) -> R<Vec<Option<i64>>> {
+        let a = self.arr(r)?;
+        let secs = self.arr(*a.first().ok_or("short timestamps")? as usize)?;
+        let null = *secs.first().ok_or("short timestamps")?;
+        Ok(secs[1..].iter().map(|&v| (v != null).then_some(v)).collect())
+    }
+
     fn blob(&self, r: usize) -> R<&[u8]> {
         let h = self.hdr(r)?;
         self.d.get(r + 8..r + 8 + h.size).ok_or_else(|| "short blob".to_string())
@@ -100,7 +116,8 @@ impl Realm {
         let mut out = Vec::new();
         for o in offs {
             let o = (o as usize).min(bl.len());
-            out.push(Self::utf8(&bl[prev.min(o)..o]));
+            // each string of a medium leaf is stored with a zero byte after it
+            out.push(Self::utf8(&bl[prev.min(o)..o]).trim_end_matches('\0').to_string());
             prev = o;
         }
         Ok(out)
@@ -142,7 +159,10 @@ impl Realm {
         if h.inner {
             let a = self.arr(r)?;
             let children = &a[3..];
-            let keys = if a[0] != 0 { self.uarr(a[0] as usize)? } else { (0..children.len() as i64).map(|i| i * 256).collect() };
+            // without an array of keys, child i starts at i << (8 * depth): 256 keys a leaf, 256 children an inner node, and the
+            // second entry is the (tagged) depth of the tree under this node
+            let depth = (a[1] >> 1).max(1);
+            let keys = if a[0] != 0 { self.uarr(a[0] as usize)? } else { (0..children.len() as i64).map(|i| i << (8 * depth)).collect() };
             for (k, c) in keys.iter().zip(children) {
                 self.leaves(*c as usize, base + k, out)?;
             }
@@ -199,23 +219,38 @@ pub fn lazer_dir() -> Option<PathBuf> {
     c.into_iter().find(|p| p.join("client.realm").is_file() && p.join("files").is_dir())
 }
 
-/// Every set in the database that is not waiting to be deleted.
-pub fn read_sets(dir: &Path) -> R<Vec<LazerSet>> {
+fn open(dir: &Path) -> R<Realm> {
     let path = dir.join("client.realm");
     let d = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     if d.get(16..20) != Some(b"T-DB") {
         return Err("client.realm is not a Realm file".into());
     }
-    let rl = Realm { d };
-    let leaf_rows = |t: &Table| -> R<Vec<(Vec<i64>, Vec<i64>)>> {
+    Ok(Realm { d })
+}
+
+impl Realm {
+    /// The leaves of a table, each with its object keys.
+    fn rows(&self, t: &Table) -> R<Vec<(Vec<i64>, Vec<i64>)>> {
         let mut ls = Vec::new();
-        rl.leaves(t.root, 0, &mut ls)?;
-        ls.into_iter().map(|(l, base)| {
-            let a = rl.arr(l)?;
-            let keys = rl.keys(&a, base)?;
-            Ok((a, keys))
-        }).collect()
-    };
+        self.leaves(t.root, 0, &mut ls)?;
+        ls.into_iter()
+            .map(|(l, base)| {
+                let a = self.arr(l)?;
+                let keys = self.keys(&a, base)?;
+                Ok((a, keys))
+            })
+            .collect()
+    }
+}
+
+/// Every set in the database that is not waiting to be deleted.
+pub fn read_sets(dir: &Path) -> R<Vec<LazerSet>> {
+    Ok(sets_keyed(&open(dir)?)?.0)
+}
+
+/// The sets, and where each object key of the set table is among them.
+fn sets_keyed(rl: &Realm) -> R<(Vec<LazerSet>, HashMap<i64, usize>)> {
+    let leaf_rows = |t: &Table| rl.rows(t);
     let file_t = rl.table("File")?;
     let mut hashes: HashMap<i64, String> = HashMap::new();
     for (a, keys) in leaf_rows(&file_t)? {
@@ -235,6 +270,7 @@ pub fn read_sets(dir: &Path) -> R<Vec<LazerSet>> {
     }
     let set_t = rl.table("BeatmapSet")?;
     let mut sets = Vec::new();
+    let mut by_key = HashMap::new();
     for (a, keys) in leaf_rows(&set_t)? {
         let lists = rl.arr(set_t.col(&a, "Files")?)?;
         let pending = rl.arr(set_t.col(&a, "DeletePending")?)?;
@@ -246,10 +282,124 @@ pub fn read_sets(dir: &Path) -> R<Vec<LazerSet>> {
                 let (name, f) = usage.get(&k)?;
                 Some((name.clone(), hashes.get(f)?.clone()))
             }).collect();
+            by_key.insert(keys[i], sets.len());
             sets.push(LazerSet { files });
         }
     }
-    Ok(sets)
+    Ok((sets, by_key))
+}
+
+/// One difficulty of the lazer library, as lazer itself lists it.
+pub struct LazerMap {
+    /// Its set, as an index into the sets `read_library` returns.
+    pub set: usize,
+    /// The .osu file's name in the set.
+    pub file: String,
+    pub artist: String,
+    pub title: String,
+    pub creator: String,
+    pub version: String,
+    pub stars: f32,
+    /// The hash of the set's background picture, when it has one.
+    pub background: Option<String>,
+    pub bpm: f64,
+    /// From the first to the last object, in milliseconds.
+    pub length: f64,
+    pub source: String,
+    /// Unix seconds.
+    pub last_played: Option<i64>,
+    /// The set's dates, in Unix seconds.
+    pub date_added: i64,
+    pub date_ranked: Option<i64>,
+    pub date_submitted: Option<i64>,
+}
+
+/// The osu!standard difficulties of the library (read-only, straight from lazer's database: no file is opened), with their sets.
+pub fn read_library(dir: &Path) -> R<(Vec<LazerSet>, Vec<LazerMap>)> {
+    let rl = open(dir)?;
+    let (sets, set_of) = sets_keyed(&rl)?;
+    // rulesets by key ("osu" is osu!standard), mappers by key, then the metadata (title, artist, mapper, background) by key
+    let rs_t = rl.table("Ruleset")?;
+    let mut ruleset: HashMap<i64, String> = HashMap::new();
+    for (a, keys) in rl.rows(&rs_t)? {
+        ruleset.extend(keys.into_iter().zip(rl.strings(rs_t.col(&a, "ShortName")?)?));
+    }
+    let user_t = rl.table("RealmUser")?;
+    let mut users: HashMap<i64, String> = HashMap::new();
+    for (a, keys) in rl.rows(&user_t)? {
+        users.extend(keys.into_iter().zip(rl.strings(user_t.col(&a, "Username")?)?));
+    }
+    let meta_t = rl.table("BeatmapMetadata")?;
+    let mut meta: HashMap<i64, (String, String, String, String, String)> = HashMap::new();
+    for (a, keys) in rl.rows(&meta_t)? {
+        let title = rl.strings(meta_t.col(&a, "Title")?)?;
+        let artist = rl.strings(meta_t.col(&a, "Artist")?)?;
+        let author = rl.arr(meta_t.col(&a, "Author")?)?;
+        let bg = rl.strings(meta_t.col(&a, "BackgroundFile")?)?;
+        let source = rl.strings(meta_t.col(&a, "Source")?)?;
+        for (i, k) in keys.into_iter().enumerate() {
+            let who = author.get(i).and_then(|l| users.get(&(l - 1))).cloned().unwrap_or_default();
+            meta.insert(k, (artist[i].clone(), title[i].clone(), who, bg[i].clone(), source[i].clone()));
+        }
+    }
+    // the dates of the sets (added, ranked, submitted) by set
+    let set_t = rl.table("BeatmapSet")?;
+    let mut dates: HashMap<usize, (i64, Option<i64>, Option<i64>)> = HashMap::new();
+    for (a, keys) in rl.rows(&set_t)? {
+        let added = rl.timestamps(set_t.col(&a, "DateAdded")?)?;
+        let ranked = rl.timestamps(set_t.col(&a, "DateRanked")?)?;
+        let submitted = rl.timestamps(set_t.col(&a, "DateSubmitted")?)?;
+        for (i, k) in keys.into_iter().enumerate() {
+            if let Some(&si) = set_of.get(&k) {
+                dates.insert(si, (added.get(i).copied().flatten().unwrap_or(0), ranked.get(i).copied().flatten(), submitted.get(i).copied().flatten()));
+            }
+        }
+    }
+    let map_t = rl.table("Beatmap")?;
+    let mut maps = Vec::new();
+    for (a, keys) in rl.rows(&map_t)? {
+        let version = rl.strings(map_t.col(&a, "DifficultyName")?)?;
+        let rs = rl.arr(map_t.col(&a, "Ruleset")?)?;
+        let md = rl.arr(map_t.col(&a, "Metadata")?)?;
+        let set = rl.arr(map_t.col(&a, "BeatmapSet")?)?;
+        let hash = rl.strings(map_t.col(&a, "Hash")?)?;
+        let hidden = rl.arr(map_t.col(&a, "Hidden")?)?;
+        let stars = rl.doubles(map_t.col(&a, "StarRating")?)?;
+        let bpm = rl.doubles(map_t.col(&a, "BPM")?)?;
+        let length = rl.doubles(map_t.col(&a, "Length")?)?;
+        let played = rl.timestamps(map_t.col(&a, "LastPlayed")?)?;
+        for i in 0..keys.len() {
+            if hidden.get(i).copied().unwrap_or(0) != 0 || ruleset.get(&(rs[i] - 1)).map(|s| s.as_str()) != Some("osu") {
+                continue;
+            }
+            let Some(&si) = set_of.get(&(set[i] - 1)) else { continue };
+            let files = &sets[si].files;
+            let Some((file, _)) = files.iter().find(|(n, h)| *h == hash[i] && n.to_lowercase().ends_with(".osu")) else { continue };
+            let (artist, title, creator, bg, source) = meta.get(&(md[i] - 1)).cloned().unwrap_or_default();
+            let background = (!bg.is_empty()).then(|| files.iter().find(|(n, _)| n.eq_ignore_ascii_case(&bg)).map(|(_, h)| h.clone())).flatten();
+            let s = stars.get(i).copied().unwrap_or(0.0);
+            let (date_added, date_ranked, date_submitted) = dates.get(&si).copied().unwrap_or_default();
+            let finite = |v: Option<&f64>| v.copied().filter(|v| v.is_finite()).unwrap_or(0.0);
+            maps.push(LazerMap {
+                set: si,
+                file: file.clone(),
+                artist,
+                title,
+                creator,
+                version: version[i].clone(),
+                stars: if s.is_finite() { s as f32 } else { 0.0 },
+                background,
+                bpm: finite(bpm.get(i)),
+                length: finite(length.get(i)),
+                source,
+                last_played: played.get(i).copied().flatten(),
+                date_added,
+                date_ranked,
+                date_submitted,
+            });
+        }
+    }
+    Ok((sets, maps))
 }
 
 /// One skin of the lazer database: its name and files as (name, SHA-256).
@@ -304,7 +454,7 @@ pub fn read_skins(dir: &Path) -> R<Vec<LazerSkin>> {
             }
             let files: Vec<(String, String)> = rl.flat_list(lists[i] as usize)?.into_iter().filter_map(|k| {
                 let (name, f) = usage.get(&k)?;
-                Some((name.trim_end_matches(' ').to_string(), hashes.get(f)?.trim_end_matches(' ').to_string()))
+                Some((name.trim_end_matches('\0').to_string(), hashes.get(f)?.trim_end_matches('\0').to_string()))
             }).collect();
             if std::env::var_os("SKIN_STUDIO_REALM_DEBUG").is_some() {
                 let raw = rl.flat_list(lists[i] as usize)?;
@@ -318,23 +468,60 @@ pub fn read_skins(dir: &Path) -> R<Vec<LazerSkin>> {
     Ok(skins)
 }
 
-/// Copy the files of a skin into `dest` under their own names.
+/// Copy the files of a skin into `dest` under their own names. The files are copied on every core (a first copy of a skin of a thousand
+/// files took most of a second one by one), and a stamp marks a finished copy, so a skin copied before is not looked at again (the
+/// folder's name already holds a hash of the skin's files, so a changed skin gets a folder of its own).
 pub fn materialize_skin(dir: &Path, skin: &LazerSkin, dest: &Path) -> R<()> {
-    for (name, hash) in &skin.files {
-        if name.contains("..") || Path::new(name).is_absolute() || hash.len() < 2 {
-            continue;
-        }
-        let to = dest.join(name);
-        let src = file_path(dir, hash);
-        if to.is_file() && std::fs::metadata(&to).ok().map(|m| m.len()) == std::fs::metadata(&src).ok().map(|m| m.len()) {
-            continue;
-        }
-        if let Some(p) = to.parent() {
-            std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
-        }
-        std::fs::copy(&src, &to).map_err(|e| format!("{}: {e}", src.display()))?;
+    if skin_copied(dest) {
+        return Ok(());
     }
-    Ok(())
+    use rayon::prelude::*;
+    skin_copy_jobs(dir, skin, dest).par_iter().try_for_each(|(src, to)| copy_file(src, to))?;
+    mark_skin_copied(dest)
+}
+
+/// The stamp that marks a skin's copy in `dest` complete.
+pub fn skin_copied_stamp(dest: &Path) -> PathBuf {
+    dest.join(".skin-studio-copied")
+}
+
+/// Whether a skin's copy in `dest` is complete.
+pub fn skin_copied(dest: &Path) -> bool {
+    skin_copied_stamp(dest).is_file()
+}
+
+pub fn mark_skin_copied(dest: &Path) -> R<()> {
+    std::fs::write(skin_copied_stamp(dest), b"").map_err(|e| e.to_string())
+}
+
+/// What copying a skin into `dest` means: (file in lazer's store, where it goes), for every file of the skin.
+pub fn skin_copy_jobs(dir: &Path, skin: &LazerSkin, dest: &Path) -> Vec<(PathBuf, PathBuf)> {
+    skin.files
+        .iter()
+        .filter(|(name, hash)| !name.contains("..") && !Path::new(name).is_absolute() && hash.len() >= 2)
+        .map(|(name, hash)| (file_path(dir, hash), dest.join(name)))
+        .collect()
+}
+
+/// One file of a copy. A file already there is left as it is (it is a finished copy, or an edit of one: a copy is written under
+/// another name and renamed, so a copy cut short never looks finished).
+pub fn copy_file(src: &Path, to: &Path) -> R<()> {
+    if to.exists() {
+        return Ok(());
+    }
+    if let Some(p) = to.parent() {
+        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+    }
+    let part = partial_name(to);
+    std::fs::copy(src, &part).map_err(|e| format!("{}: {e}", src.display()))?;
+    std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+}
+
+/// Where a file is written before it is renamed to `to` (unique per thread, so two copies of one file never meet).
+pub fn partial_name(to: &Path) -> PathBuf {
+    let mut name = to.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{:?}.part", std::thread::current().id()).replace(['(', ')'], ""));
+    to.with_file_name(name)
 }
 
 #[cfg(test)]
@@ -377,6 +564,11 @@ fn materialize(dir: &Path, set: &LazerSet, all: bool) -> R<PathBuf> {
     Ok(dest)
 }
 
+/// Copy a set out of the database (its difficulties, music and hit sounds under their own names) to play it; returns the folder.
+pub fn materialize_set(dir: &Path, set: &LazerSet) -> R<PathBuf> {
+    materialize(dir, set, true)
+}
+
 fn xorshift(s: &mut u64) -> u64 {
     *s ^= *s << 13;
     *s ^= *s >> 7;
@@ -385,8 +577,25 @@ fn xorshift(s: &mut u64) -> u64 {
 }
 
 /// A random osu!standard difficulty from the lazer library, copied to a temporary folder.
+/// The sets with a difficulty in them, read once and kept until the database file changes (reading it is most of the time a
+/// random map takes).
+fn sets_with_maps(dir: &Path) -> R<std::sync::Arc<Vec<LazerSet>>> {
+    use std::sync::{Arc, Mutex};
+    type Cached = (PathBuf, Option<(std::time::SystemTime, u64)>, Arc<Vec<LazerSet>>);
+    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+    let stamp = std::fs::metadata(dir.join("client.realm")).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+    if let Some((d, s, sets)) = CACHE.lock().unwrap().as_ref() {
+        if d == dir && *s == stamp && stamp.is_some() {
+            return Ok(sets.clone());
+        }
+    }
+    let sets: Arc<Vec<LazerSet>> = Arc::new(read_sets(dir)?.into_iter().filter(|s| s.files.iter().any(|(n, _)| n.to_lowercase().ends_with(".osu"))).collect());
+    *CACHE.lock().unwrap() = Some((dir.to_path_buf(), stamp, sets.clone()));
+    Ok(sets)
+}
+
 pub fn random_map(dir: &Path, seed: u64) -> R<PathBuf> {
-    let sets: Vec<LazerSet> = read_sets(dir)?.into_iter().filter(|s| s.files.iter().any(|(n, _)| n.to_lowercase().ends_with(".osu"))).collect();
+    let sets = sets_with_maps(dir)?;
     if sets.is_empty() {
         return Err("The lazer library has no beatmaps.".into());
     }
@@ -422,8 +631,27 @@ mod tests {
         assert!(!sets.is_empty());
         let (_, h) = &sets[sets.len() - 1].files[0];
         assert!(file_path(&dir, h).is_file());
+        let t = std::time::Instant::now();
+        let (_, maps) = read_library(&dir).unwrap();
+        eprintln!("{} osu!standard difficulties in {:?}", maps.len(), t.elapsed());
+        // nearly every map has a title, a mapper and a background (a wrong key in a big table leaves many without)
+        let n = maps.len();
+        eprintln!("no title {}, no creator {}, no bg {}", maps.iter().filter(|m| m.title.is_empty()).count(), maps.iter().filter(|m| m.creator.is_empty()).count(), maps.iter().filter(|m| m.background.is_none()).count());
+        assert!(maps.iter().filter(|m| m.title.is_empty()).count() * 100 < n);
+        assert!(maps.iter().filter(|m| m.background.is_none()).count() * 10 < n);
+        assert!(!maps.is_empty());
+        assert!(maps.iter().all(|m| m.file.to_lowercase().ends_with(".osu")));
+        assert!(maps.iter().any(|m| !m.title.is_empty() && !m.creator.is_empty() && m.stars > 0.5 && m.stars < 20.0 && m.background.is_some()));
+        // the numbers and dates song select sorts by (dates after 2007, when osu! started)
+        assert!(maps.iter().filter(|m| m.date_added > 1_167_609_600).count() * 100 > n * 99);
+        assert!(maps.iter().any(|m| m.date_ranked.is_some_and(|d| d > 1_167_609_600)));
+        assert!(maps.iter().filter(|m| m.bpm > 20.0 && m.bpm < 1000.0 && m.length > 1000.0).count() * 10 > n * 9);
+        eprintln!("played {}, ranked {}, submitted {}, with source {}", maps.iter().filter(|m| m.last_played.is_some()).count(), maps.iter().filter(|m| m.date_ranked.is_some()).count(), maps.iter().filter(|m| m.date_submitted.is_some()).count(), maps.iter().filter(|m| !m.source.is_empty()).count());
         let m = random_map(&dir, 7).unwrap();
         eprintln!("random map {}", m.display());
         assert!(m.is_file());
     }
 }
+
+
+

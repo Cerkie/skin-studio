@@ -62,9 +62,18 @@ fn render_layer(base: &Sprite, cw: usize, ch: usize, cx: f32, cy: f32, sx: f32, 
     out
 }
 
+/// The custom image with the bands of its 8-bit gradients rebuilt (deband's rebuild-and-relax method), before it is drawn into
+/// frames: the frames themselves are made in floating point and dithered when saved, so banding can only come from the image.
+fn smooth_banded_source(sp: Sprite) -> Sprite {
+    let im = Img { w: sp.w, h: sp.h, px: sp.px.iter().map(|p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]).collect() };
+    let out = crate::deband::rebuild(&im, 64.0, 3.0, 3.0, crate::deband::Mode::Relax, 32);
+    Sprite { w: out.w, h: out.h, px: out.px.iter().map(|p| if p[3] > 1e-6 { [p[0] / p[3], p[1] / p[3], p[2] / p[3], p[3]] } else { [1.0, 1.0, 1.0, 0.0] }).collect() }
+}
+
 fn base_sprite(s: &Settings, scale: usize) -> Sprite {
     if s.preset == "Custom image..." {
         if let Ok(sp) = sources::load_png(std::path::Path::new(&s.image)) {
+            let sp = if s.deband_on { smooth_banded_source(sp) } else { sp };
             if scale == 2 {
                 let up = img::affine(
                     &Img { w: sp.w, h: sp.h, px: sp.px.iter().map(|p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]).collect() },
@@ -377,14 +386,6 @@ fn decorate(frames: Vec<Frame>, s: &Settings, scale: usize) -> Vec<Frame> {
     frames.into_par_iter().map(|f| f.map(|im| decorate_one(&im, s, scale, m))).collect()
 }
 
-fn debanded(frames: Vec<Frame>, s: &Settings, scale: usize) -> Vec<Frame> {
-    if !s.deband_on {
-        return frames;
-    }
-    let p = crate::deband::Params { radius: s.deband_radius * scale as f32, thr_rgb: s.deband_thr_rgb, thr_a: s.deband_thr_a, iterations: s.deband_iter, grain: s.deband_grain / 12.0f32.sqrt(), kind: if s.deband_grain > 0.0 { crate::deband::Grain::Uniform } else { crate::deband::Grain::None }, mono: true, quantize: true, limit: 0.0, elast: 3.0, narrowing: false, adv: crate::deband::Advanced::default() };
-    frames.into_par_iter().map(|f| f.map(|im| crate::deband::deband(&im, &p))).collect()
-}
-
 // ---------------------------------------------------------------------------------------------- time of a frame
 /// The motion time (in ms of the design, the axis the keyframes are on) that frame `idx` of the animation shows, or `None` for
 /// the blank frames before and after the animation itself. This is what `render_frames` and `make_seamless_frames` evaluate the
@@ -422,7 +423,7 @@ pub fn frame_tau(s: &Settings, idx: usize) -> Option<f32> {
 pub fn build_frames(s: &Settings, scale: usize, opt: &Options) -> Vec<Frame> {
     if s.is_seamless() {
         let f = make_seamless_frames(s, scale, opt);
-        return debanded(decorate(windowed(f, s), s, scale), s, scale);
+        return decorate(windowed(f, s), s, scale);
     }
     let base = base_sprite(s, scale);
     let mut t = s.clone();
@@ -434,7 +435,7 @@ pub fn build_frames(s: &Settings, scale: usize, opt: &Options) -> Vec<Frame> {
         }
     }
     let f = render_frames(&t, &base, scale, opt);
-    pad_to_life(debanded(decorate(windowed(f, s), s, scale), s, scale), s)
+    pad_to_life(decorate(windowed(f, s), s, scale), s)
 }
 
 #[cfg(test)]

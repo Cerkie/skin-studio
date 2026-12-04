@@ -1,5 +1,5 @@
 //! Renders a `game::scene::Frame`: skin sprites in one instanced draw per run, slider bodies with a depth buffer
-//! (depth pre-pass, then color where depth is equal, so overlapping parts of one slider never blend twice).
+//! (depth pre-pass, then color at the nearest depth, written once per pixel, so overlapping parts of one slider never blend twice).
 use bytemuck::{Pod, Zeroable};
 use game::scene::{Frame, Op, SliderGeom};
 
@@ -22,7 +22,7 @@ struct SliderInst {
     misc: [f32; 4],
 }
 
-const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const DEPTH: wgpu::TextureFormat = wgpu::TextureFormat::Depth24PlusStencil8;
 const SAMPLES: u32 = 4;
 
 pub struct GameRenderer {
@@ -42,7 +42,7 @@ pub struct GameRenderer {
     /// The exact growing and shrinking ends of the slider bodies, rebuilt every frame.
     dyn_verts: wgpu::Buffer,
     dyn_cap: usize,
-    dyn_scratch: Vec<[f32; 3]>,
+    dyn_scratch: Vec<[f32; 4]>,
     /// Per slider of the frame: the ranges of `dyn_scratch` to draw.
     dyn_ranges: Vec<Vec<std::ops::Range<u32>>>,
     /// First vertex of each slider's geometry in `verts`.
@@ -158,7 +158,7 @@ impl GameRenderer {
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 48, shader_location: 4 },
             wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 64, shader_location: 5 },
         ];
-        let vert_attrs = [wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 }];
+        let vert_attrs = [wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 0, shader_location: 0 }];
         let inst_attrs: Vec<_> = (0..4u64).map(|i| wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: i * 16, shader_location: 1 + i as u32 }).collect();
         let color_target = |write: wgpu::ColorWrites| Some(wgpu::ColorTargetState { format, blend: Some(blend()), write_mask: write });
         let ds = |compare, write| Some(wgpu::DepthStencilState { format: DEPTH, depth_write_enabled: Some(write), depth_compare: Some(compare), stencil: Default::default(), bias: Default::default() });
@@ -205,7 +205,7 @@ impl GameRenderer {
             cache: None,
         });
         let slider_buffers = [
-            Some(wgpu::VertexBufferLayout { array_stride: 12, step_mode: wgpu::VertexStepMode::Vertex, attributes: &vert_attrs }),
+            Some(wgpu::VertexBufferLayout { array_stride: 16, step_mode: wgpu::VertexStepMode::Vertex, attributes: &vert_attrs }),
             Some(wgpu::VertexBufferLayout { array_stride: std::mem::size_of::<SliderInst>() as u64, step_mode: wgpu::VertexStepMode::Instance, attributes: &inst_attrs }),
         ];
         let slider_vertex = || wgpu::VertexState { module: &shader, entry_point: Some("vs_slider"), compilation_options: Default::default(), buffers: &slider_buffers };
@@ -226,14 +226,25 @@ impl GameRenderer {
             vertex: slider_vertex(),
             fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs_slider"), compilation_options: Default::default(), targets: &[color_target(wgpu::ColorWrites::ALL)] }),
             primitive: Default::default(),
-            depth_stencil: ds(wgpu::CompareFunction::LessEqual, false),
+            // only where the pre-pass left this body's own depth, and once per sample: the stencil is marked with the slider's
+            // reference as it is drawn, so a second piece of the body exactly as near is turned away
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH,
+                depth_write_enabled: Some(false),
+                depth_compare: Some(wgpu::CompareFunction::Equal),
+                stencil: {
+                    let face = wgpu::StencilFaceState { compare: wgpu::CompareFunction::NotEqual, fail_op: wgpu::StencilOperation::Keep, depth_fail_op: wgpu::StencilOperation::Keep, pass_op: wgpu::StencilOperation::Replace };
+                    wgpu::StencilState { front: face, back: face, read_mask: 0xff, write_mask: 0xff }
+                },
+                bias: Default::default(),
+            }),
             multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
             multiview_mask: None,
             cache: None,
         });
 
         // all slider meshes in one static buffer
-        let mut all: Vec<[f32; 3]> = Vec::new();
+        let mut all: Vec<[f32; 4]> = Vec::new();
         let mut base = Vec::new();
         for g in geoms {
             base.push(all.len() as u32);
@@ -241,12 +252,12 @@ impl GameRenderer {
                 all.extend_from_slice(&g.verts);
             }
         }
-        let verts = device.create_buffer(&wgpu::BufferDescriptor { label: Some("slider verts"), size: (all.len().max(1) * 12) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let verts = device.create_buffer(&wgpu::BufferDescriptor { label: Some("slider verts"), size: (all.len().max(1) * 16) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         if !all.is_empty() {
             queue.write_buffer(&verts, 0, bytemuck::cast_slice(&all));
         }
         let dyn_cap = 1 << 16;
-        let dyn_verts = device.create_buffer(&wgpu::BufferDescriptor { label: Some("slider ends"), size: (dyn_cap * 12) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let dyn_verts = device.create_buffer(&wgpu::BufferDescriptor { label: Some("slider ends"), size: (dyn_cap * 16) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let inst_cap = 65536;
         let slider_cap = 256;
         let instances = device.create_buffer(&wgpu::BufferDescriptor { label: Some("instances"), size: (inst_cap * std::mem::size_of::<Instance>()) as u64, usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
@@ -258,7 +269,7 @@ impl GameRenderer {
 
     /// Replace the static slider mesh buffer in-place (e.g. after live CS/AR/HR changes without reloading audio).
     pub fn set_geoms(&mut self, geoms: &[Option<SliderGeom>]) {
-        let mut all: Vec<[f32; 3]> = Vec::new();
+        let mut all: Vec<[f32; 4]> = Vec::new();
         self.base.clear();
         for g in geoms {
             self.base.push(all.len() as u32);
@@ -266,7 +277,7 @@ impl GameRenderer {
                 all.extend_from_slice(&g.verts);
             }
         }
-        let need = (all.len().max(1) * 12) as u64;
+        let need = (all.len().max(1) * 16) as u64;
         if need > self.verts.size() {
             self.verts = self.device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("slider verts"),
@@ -353,6 +364,9 @@ impl GameRenderer {
     }
 
     pub fn resize(&mut self, size: (u32, u32)) {
+        if size == self.size {
+            return;
+        }
         self.size = size;
         self.depth = depth_tex(&self.device, size);
         self.msaa = msaa_tex(&self.device, size, self.format);
@@ -430,7 +444,7 @@ impl GameRenderer {
                 depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                     view: &self.depth,
                     depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
-                    stencil_ops: None,
+                    stencil_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(0), store: wgpu::StoreOp::Discard }),
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
@@ -462,6 +476,7 @@ impl GameRenderer {
                         let v1 = self.base[s.geom] + g.caps[last].end;
                         pass.set_vertex_buffer(0, self.verts.slice(..));
                         pass.set_vertex_buffer(1, self.slider_insts.slice(..));
+                        pass.set_stencil_reference(*si as u32 % 255 + 1);
                         for pipe in [&self.prepass_pipe, &self.body_pipe] {
                             pass.set_pipeline(pipe);
                             pass.set_vertex_buffer(0, self.verts.slice(..));

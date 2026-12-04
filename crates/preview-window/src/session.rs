@@ -60,11 +60,17 @@ impl<S: rodio::Source<Item = f32>> rodio::Source for CountSrc<S> {
     }
 }
 
+/// How long the music eases in after a map starts, and out when another one replaces it, in seconds.
+const FADE_IN: f32 = 0.45;
+const FADE_OUT: f32 = 0.3;
+
 struct Audio {
     /// The player's speed. A seek is requested in output time (the player multiplies it by the speed), the song position is not.
     speed: f32,
-    /// Eases the sound in after a map starts (and a seek or speed change), so there is no click.
+    /// Eases the sound in after a map starts, so there is no click.
     born: std::time::Instant,
+    /// Eases it out when another map is on its way (see `Session::fade_out`).
+    fade_out: Option<std::time::Instant>,
     gain: f32,
     /// After a seek the music position is not trusted for a moment.
     ignore_until: std::time::Instant,
@@ -93,13 +99,9 @@ fn decode(path: &std::path::Path) -> Option<Sample> {
 }
 
 impl Drop for Audio {
-    /// A short fade-out, so replacing a map while it plays does not click.
+    /// Replacing a map goes through `Fading`, so the sound is already silent here; nothing may wait on the frame's thread.
     fn drop(&mut self) {
         self.stop_loops();
-        for i in 1..=8 {
-            self.player.set_volume(self.volume * self.gain * (1.0 - i as f32 / 8.0));
-            std::thread::sleep(Duration::from_millis(6));
-        }
     }
 }
 
@@ -182,10 +184,16 @@ impl Audio {
         self.player.set_volume(self.volume * self.gain);
     }
 
-    /// Fade in over a third of a second.
+    /// Ease in over FADE_IN after the start and out over FADE_OUT once a fade-out began (both ease in and out).
     fn update_gain(&mut self) {
-        let g = (self.born.elapsed().as_secs_f32() / 0.35).min(1.0);
-        let g = g * g;
+        let smooth = |x: f32| {
+            let x = x.clamp(0.0, 1.0);
+            x * x * (3.0 - 2.0 * x)
+        };
+        let mut g = smooth(self.born.elapsed().as_secs_f32() / FADE_IN);
+        if let Some(t) = self.fade_out {
+            g *= 1.0 - smooth(t.elapsed().as_secs_f32() / FADE_OUT);
+        }
         if (g - self.gain).abs() > 1e-4 {
             self.gain = g;
             self.player.set_volume(self.volume * g);
@@ -212,10 +220,11 @@ impl Audio {
     }
 }
 
-/// Decode every sample the map can use. The beatmap folder wins over the skin, as in the game.
-pub fn load_samples(map: &Beatmap, skins: &[&Skin], events: &[game::hitsound::HitEvent], loops: &[game::hitsound::LoopEvent]) -> std::collections::HashMap<String, Sample> {
+/// Decode every sample the map can use. With `map_dir` (the map's own hitsounds turned on) the samples in the beatmap folder win over
+/// the skin, as in the game; without it only the skins are used.
+pub fn load_samples(map_dir: Option<&std::path::Path>, skins: &[&Skin], events: &[game::hitsound::HitEvent], loops: &[game::hitsound::LoopEvent]) -> std::collections::HashMap<String, Sample> {
     let mut in_map: std::collections::HashMap<String, PathBuf> = Default::default();
-    if let Ok(rd) = std::fs::read_dir(&map.dir) {
+    if let Some(rd) = map_dir.and_then(|d| std::fs::read_dir(d).ok()) {
         for e in rd.flatten() {
             let p = e.path();
             let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -259,10 +268,11 @@ fn open_audio(map: &Beatmap, samples: std::collections::HashMap<String, Sample>,
             eprintln!("audio: seek failed ({e:?})");
         }
     }
-    let mut a = Audio { path: path.clone(), speed: 1.0, born: std::time::Instant::now(), gain: 0.0, ignore_until: std::time::Instant::now(), count, per_sec, sink, player, samples, volume, events, next_event: 0, loops, active: None };
+    let mut a = Audio { path: path.clone(), speed: 1.0, born: std::time::Instant::now(), fade_out: None, gain: 0.0, ignore_until: std::time::Instant::now(), count, per_sec, sink, player, samples, volume, events, next_event: 0, loops, active: None };
     a.set_volume(volume);
     a.seek_events(start_ms);
-    a.player.play();
+    // held until the session is shown (`Session::start`)
+    a.player.pause();
     Some(a)
 }
 
@@ -313,6 +323,7 @@ pub struct SessionConfig {
     /// Moves the music against the map, in ms (positive = the music comes later). Hit sounds are not affected.
     pub offset_ms: f32,
     pub cursor_scale: f32,
+    pub show_cursor: bool,
     pub hit_lighting: bool,
     pub snake_in: bool,
     pub snake_out: bool,
@@ -325,6 +336,9 @@ pub struct SessionConfig {
     pub hidden: bool,
     /// Carry on from this map time (and play or pause state) instead of the start, as after a skin change.
     pub resume: Option<(f32, bool)>,
+    /// Of the map's own beatmap skin: its slider body colour (SliderTrackOverride), and the hitsounds in its folder.
+    pub map_slider_body: bool,
+    pub map_hitsounds: bool,
 }
 
 /// Everything about a session that needs no GPU or audio device, so it can be built on a worker thread.
@@ -351,32 +365,57 @@ impl Prepared {
 /// Load the map and skin, rasterize the sheet at the given pixels-per-view-unit and decode the hit sounds.
 pub fn prepare(cfg: SessionConfig, ss: f32) -> Result<Prepared, String> {
     let t = std::time::Instant::now();
-    let raw_map = Beatmap::parse_file(&cfg.map)?;
+    let mut raw_map = Beatmap::parse_file(&cfg.map)?;
+    if !cfg.map_slider_body {
+        raw_map.slider_track = None;
+    }
     let mut mod_map = raw_map.clone();
     mod_map.override_difficulty(cfg.override_cs, cfg.override_ar, cfg.hard_rock);
     let map = Arc::new(mod_map);
-    let skin = Arc::new(Skin::open(&cfg.skin)?);
+    let skin = open_skin(&cfg.skin)?;
     let base = base_sheet(&skin, &map, ss);
     let events = game::hitsound::events(&map);
     let loops = game::hitsound::loops(&map);
     let samples = if cfg.audio {
-        let sound_skin = cfg.sound_skin.as_ref().and_then(|p| Skin::open(p).ok());
+        let sound_skin = cfg.sound_skin.as_ref().and_then(|p| open_skin(p).ok());
         let mut sound_skins: Vec<&Skin> = Vec::new();
         if skin.style == skin::Style::Legacy {
             sound_skins.push(&skin);
         }
-        if let Some(s) = &sound_skin {
+        if let Some(s) = sound_skin.as_deref() {
             sound_skins.push(s);
         }
-        load_samples(&map, &sound_skins, &events, &loops)
+        load_samples(cfg.map_hitsounds.then_some(map.dir.as_path()), &sound_skins, &events, &loops)
     } else {
         Default::default()
     };
     Ok(Prepared { raw_map, map, skin, base, ss, samples, events, loops, cfg, load_ms: t.elapsed().as_secs_f64() * 1000.0 })
 }
 
+/// A skin opened for an earlier map, so the next map does not list its folder again. It is opened again when it changed: a file
+/// added or removed (the folder's time), its skin.ini, or its .osk. (The pictures themselves are read for every map anyway.)
+fn open_skin(path: &std::path::Path) -> Result<Arc<Skin>, String> {
+    type Entry = (PathBuf, Option<std::time::SystemTime>, Option<std::time::SystemTime>, Arc<Skin>);
+    static CACHE: std::sync::Mutex<Vec<Entry>> = std::sync::Mutex::new(Vec::new());
+    let time = |p: &std::path::Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let stamp = (time(path), time(&path.join("skin.ini")));
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((_, _, _, s)) = cache.iter().find(|(p, a, b, _)| p == path && (*a, *b) == stamp) {
+        return Ok(s.clone());
+    }
+    let skin = Arc::new(Skin::open(path)?);
+    cache.retain(|(p, ..)| p != path);
+    if cache.len() >= 4 {
+        cache.remove(0);
+    }
+    cache.push((path.to_path_buf(), stamp.0, stamp.1, skin.clone()));
+    Ok(skin)
+}
+
 pub struct Session {
     raw_map: Beatmap,
+    /// The .osu file it plays.
+    pub map_path: PathBuf,
     pub map: Arc<Beatmap>,
     pub skin: Arc<Skin>,
     scene: Scene,
@@ -401,12 +440,14 @@ pub struct Session {
 }
 
 impl Session {
+    /// Builds the session; it needs no particular thread (a worker can do it, all of it is `Send`). Its music waits for `start`.
     pub fn finish(p: Prepared, device: wgpu::Device, queue: wgpu::Queue, format: wgpu::TextureFormat, size: (u32, u32)) -> Session {
         let Prepared { raw_map, map, skin, base, ss, samples, events, loops, cfg, load_ms } = p;
         let (sheet, follow) = with_follow(&base, &skin, cfg.follow.as_deref());
         let sheet = Arc::new(sheet);
         let mut scene = Scene::new(map.clone(), skin.clone(), sheet.clone(), follow);
         scene.cursor_scale = cfg.cursor_scale;
+        scene.show_cursor = cfg.show_cursor;
         scene.hit_lighting = cfg.hit_lighting;
         scene.snake_in = cfg.snake_in;
         scene.snake_out = cfg.snake_out;
@@ -427,13 +468,42 @@ impl Session {
         }
         let _ = (load_ms, n_samples, n_events, n_loops);
         let info = format_info(&map, &skin);
-        let s = Session { raw_map, map, skin, scene, base, renderer, frame: Frame::default(), audio, follow: cfg.follow.clone(), built_ss: ss, clock_ms: clock0, start_ms, end_ms, ended: false, playing: cfg.resume.map(|(_, p)| p).unwrap_or(true), offset_ms: cfg.offset_ms, speed: cfg.speed.clamp(0.05, 4.0), info, sprites: 0, sliders: 0 };
-        if !s.playing {
-            if let Some(a) = &s.audio {
-                a.player.pause();
+        Session { map_path: cfg.map.clone(), raw_map, map, skin, scene, base, renderer, frame: Frame::default(), audio, follow: cfg.follow.clone(), built_ss: ss, clock_ms: clock0, start_ms, end_ms, ended: false, playing: cfg.resume.map(|(_, p)| p).unwrap_or(true), offset_ms: cfg.offset_ms, speed: cfg.speed.clamp(0.05, 4.0), info, sprites: 0, sliders: 0 }
+    }
+
+    /// The session is on screen: its music starts (easing in) if it is playing.
+    pub fn start(&mut self) {
+        if let Some(a) = &mut self.audio {
+            a.born = std::time::Instant::now();
+            a.gain = 0.0;
+            a.player.set_volume(0.0);
+            if self.playing {
+                a.player.play();
             }
         }
-        s
+    }
+
+    /// Another map is being loaded to replace this one: its music starts easing out now.
+    pub fn fade_out(&mut self) {
+        if let Some(a) = self.audio.as_mut().filter(|a| a.fade_out.is_none()) {
+            a.fade_out = Some(std::time::Instant::now());
+        }
+    }
+
+    /// The replacement did not come (loading failed): the music eases back in.
+    pub fn cancel_fade(&mut self) {
+        if let Some(a) = self.audio.as_mut().filter(|a| a.fade_out.is_some()) {
+            a.fade_out = None;
+            a.born = std::time::Instant::now();
+        }
+    }
+
+    /// The music of a session that has been replaced, easing out (keep calling `Fading::tick` until it says it is done).
+    pub fn into_fading(mut self) -> Option<Fading> {
+        self.fade_out();
+        let mut a = self.audio.take()?;
+        a.stop_loops();
+        Some(Fading(a))
     }
 
     /// Whether both sessions play the same difficulty.
@@ -587,6 +657,7 @@ impl Session {
         }
         let mut scene = Scene::new(self.map.clone(), self.skin.clone(), self.scene.sheet.clone(), self.scene.follow.take());
         scene.cursor_scale = self.scene.cursor_scale;
+        scene.show_cursor = self.scene.show_cursor;
         scene.hit_lighting = self.scene.hit_lighting;
         scene.snake_in = self.scene.snake_in;
         scene.snake_out = self.scene.snake_out;
@@ -602,6 +673,10 @@ impl Session {
 
     pub fn set_cursor_scale(&mut self, s: f32) {
         self.scene.cursor_scale = s;
+    }
+
+    pub fn set_cursor_visible(&mut self, on: bool) {
+        self.scene.show_cursor = on;
     }
 
     /// Advance the clock by `dt` ms, following the music, and play the hit sounds that came due.
@@ -649,6 +724,17 @@ impl Session {
     }
 }
 
+/// The music of a replaced session while it eases out.
+pub struct Fading(Audio);
+
+impl Fading {
+    /// Turns it down a little more; false once it is silent (then drop it).
+    pub fn tick(&mut self) -> bool {
+        self.0.update_gain();
+        self.0.fade_out.is_some_and(|t| t.elapsed().as_secs_f32() < FADE_OUT)
+    }
+}
+
 fn format_info(map: &Beatmap, skin: &Skin) -> String {
     let cs = format!("{:.1}", map.cs);
     let cs = cs.trim_end_matches(".0");
@@ -656,3 +742,4 @@ fn format_info(map: &Beatmap, skin: &Skin) -> String {
     let ar = ar.trim_end_matches(".0");
     format!("{} [{}]\nCS {} · AR {} · {}", map.title, map.version, cs, ar, skin.name)
 }
+

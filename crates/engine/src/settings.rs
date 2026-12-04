@@ -45,12 +45,8 @@ pub struct Settings {
     pub shadow_blur: f32,
     pub shadow_color: [f32; 3],
     pub shadow_opacity: f32,
+    /// Rebuild the 8-bit gradients of a custom source image before it is drawn into frames.
     pub deband_on: bool,
-    pub deband_radius: f32,
-    pub deband_thr_rgb: f32,
-    pub deband_thr_a: f32,
-    pub deband_iter: usize,
-    pub deband_grain: f32,
     /// Properties in the order of `PROPS`.
     pub props: Vec<NumKeys>,
 }
@@ -148,11 +144,6 @@ impl Settings {
             shadow_color: keys::hex_rgb(&s(v, "shadow_color", "#000000")),
             shadow_opacity: f(v, "shadow_opacity", 0.6),
             deband_on: b(v, "deband_on", false),
-            deband_radius: f(v, "deband_radius", 8.0),
-            deband_thr_rgb: f(v, "deband_thr_rgb", 3.0),
-            deband_thr_a: f(v, "deband_thr_a", 3.0),
-            deband_iter: f(v, "deband_iter", 2.0) as usize,
-            deband_grain: f(v, "deband_grain", 0.0),
             props,
         }
     }

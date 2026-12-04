@@ -116,7 +116,28 @@ impl Scene {
         let k = self.scale;
         let (end_pos, start_pos) = (to_view(s.path.at(s.length).0), to_view(s.path.at(0.0).0));
 
-        // repeat arrows
+        // ticks
+        for span in 0..s.slides {
+            for &tick in &s.ticks {
+                let f = if span % 2 == 1 { 1.0 - tick } else { tick };
+                let span_start = o.time + span as f32 * s.span_duration;
+                let tt = span_start + tick * s.span_duration;
+                // SliderTick: pre-empt = half the time since the span began + 200 ms (66% of the slider's pre-empt in the first span)
+                let ap = (span_start + (tt - span_start) * 0.5 - if span > 0 { 200.0 } else { self.preempt * 0.66 }).max(appear);
+                if t < ap || t > tt + 150.0 {
+                    continue;
+                }
+                let pos = to_view(s.path.at(f * s.length).0);
+                let (mut al, mut sc) = (frac(t, ap, ap + 150.0), 0.5 + 0.5 * elastic_half(frac(t, ap, ap + 600.0)));
+                if t >= tt {
+                    let u = frac(t, tt, tt + 150.0);
+                    al = 1.0 - ease_out_quint(u);
+                    sc = 1.0 + 0.5 * ease_out_quad(u);
+                }
+                self.sprite(out, "ar_tick", 0, pos, k * sc, 0.0, al * alpha_whole, Some(ac));
+            }
+        }
+        // repeat arrows (above the ticks, under the head: lazer's ArgonReverseArrow stays in the slider's repeat container)
         for r in 1..s.slides {
             let pass = o.time + r as f32 * s.span_duration;
             let anim = s.span_duration.min(300.0);
@@ -138,27 +159,6 @@ impl Scene {
             let slide = if t >= pass { 0.0 } else if lt < 35.0 { -12.0 * ease_out_quad(lt / 35.0) } else { -12.0 * (1.0 - ease_out_quad((lt - 35.0) / 250.0)) };
             let off = slide * k * grow;
             self.sprite(out, "ar_edge", 0, [pos[0] + rot.cos() * off, pos[1] + rot.sin() * off], k * grow, rot, ka, None);
-        }
-        // ticks
-        for span in 0..s.slides {
-            for &tick in &s.ticks {
-                let f = if span % 2 == 1 { 1.0 - tick } else { tick };
-                let span_start = o.time + span as f32 * s.span_duration;
-                let tt = span_start + tick * s.span_duration;
-                // SliderTick: pre-empt = half the time since the span began + 200 ms (66% of the slider's pre-empt in the first span)
-                let ap = (span_start + (tt - span_start) * 0.5 - if span > 0 { 200.0 } else { self.preempt * 0.66 }).max(appear);
-                if t < ap || t > tt + 150.0 {
-                    continue;
-                }
-                let pos = to_view(s.path.at(f * s.length).0);
-                let (mut al, mut sc) = (frac(t, ap, ap + 150.0), 0.5 + 0.5 * elastic_half(frac(t, ap, ap + 600.0)));
-                if t >= tt {
-                    let u = frac(t, tt, tt + 150.0);
-                    al = 1.0 - ease_out_quint(u);
-                    sc = 1.0 + 0.5 * ease_out_quad(u);
-                }
-                self.sprite(out, "ar_tick", 0, pos, k * sc, 0.0, al * alpha_whole, Some(ac));
-            }
         }
         // head
         self.argon_circle(out, o, p, t, appear, o.time, false);

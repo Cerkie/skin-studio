@@ -5,6 +5,7 @@ pub mod atlas;
 pub mod create;
 pub mod deband;
 pub mod edit;
+pub mod elements;
 pub mod gen;
 pub mod img;
 pub mod keys;

@@ -210,10 +210,22 @@ impl Beatmap {
                     let v: Vec<&str> = line.split(',').collect();
                     if v.len() >= 2 {
                         let f = |i: usize, d: f32| v.get(i).and_then(|s| s.trim().parse::<f32>().ok()).unwrap_or(d);
+                        let uninherited = v.get(6).map(|s| s.trim() != "0").unwrap_or(true);
+                        let mut beat_len = f(1, 500.0);
+                        // as lazer: a beat length is held to 6..60000 ms (maps use 1E-120 for "infinitely" fast sliders), a NaN
+                        // timing point is not used, and an inherited point that is not negative means a slider velocity of 1
+                        if uninherited {
+                            if beat_len.is_nan() {
+                                continue;
+                            }
+                            beat_len = beat_len.clamp(6.0, 60000.0);
+                        } else if beat_len >= 0.0 || beat_len.is_nan() {
+                            beat_len = -100.0;
+                        }
                         bm.timing.push(Timing {
                             time: f(0, 0.0),
-                            beat_len: f(1, 500.0),
-                            uninherited: v.get(6).map(|s| s.trim() != "0").unwrap_or(true),
+                            beat_len,
+                            uninherited,
                             sample_set: f(3, 0.0) as u8,
                             sample_index: f(4, 0.0) as u8,
                             volume: f(5, 100.0),
@@ -227,7 +239,7 @@ impl Beatmap {
         if bm.ar < 0.0 {
             bm.ar = bm.od;
         }
-        bm.timing.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
+        bm.timing.sort_by(|a, b| a.time.total_cmp(&b.time));
         bm.build_objects(&raw_objects);
         bm.apply_stacking();
         bm
@@ -273,7 +285,8 @@ impl Beatmap {
             let mut obj = HitObject { pos: [x, y], time, end_time: time, kind: Kind::Circle, new_combo: nc, combo_index, combo_index_offsets, number: shown_number, stack: 0, hit_sound: hs, sample_set, volume, sample: SampleSpec::default() };
             if is_spinner {
                 obj.kind = Kind::Spinner;
-                obj.end_time = f(5);
+                // as lazer: a spinner that ends before it starts is one of no length
+                obj.end_time = f(5).max(time);
                 obj.sample = SampleSpec::parse(v.get(6).copied().unwrap_or(""));
             } else if ty & 2 == 0 {
                 obj.sample = SampleSpec::parse(v.get(5).copied().unwrap_or(""));
@@ -295,6 +308,10 @@ impl Beatmap {
                 }
                 let slides = (f(6) as u32).max(1);
                 let length = f(7).max(0.0);
+                // as lazer: a slider whose length or repeat count is beyond what it reads is not on the map at all
+                if length > i32::MAX as f32 || slides > 9000 {
+                    continue;
+                }
                 let path = Path::build(kind, &ctrl, length);
                 let velocity = self.slider_multiplier * 100.0 * sv / beat;
                 let span_duration = length / velocity.max(1e-6);
@@ -302,7 +319,8 @@ impl Beatmap {
                 let min_from_end = velocity * 10.0;
                 let mut ticks = Vec::new();
                 let mut d = tick_dist;
-                while d < length - min_from_end && tick_dist > 1.0 {
+                // (lazer's SliderEventGenerator makes ticks over the first 100000 pixels only)
+                while d < length.min(100_000.0) - min_from_end && tick_dist > 1.0 {
                     ticks.push(d / length);
                     d += tick_dist;
                 }
@@ -454,5 +472,31 @@ mod combo_tests {
         // the object after the break (5000) and the one after the spinner (8000) start combos
         assert_eq!(b.objects.iter().map(|o| o.number).collect::<Vec<_>>(), vec![1, 1, 2, 1]);
         assert_eq!(b.objects.iter().map(|o| o.combo_index).collect::<Vec<_>>(), vec![1, 2, 2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod odd_map_tests {
+    use super::*;
+
+    /// Mapping tricks found in real maps that once crashed the preview: a 1E-120 ms beat ("infinitely" fast sliders, Fuccho's Acid
+    /// Rain [6]), NaN beat lengths, a spinner that ends before it starts, a slider 2E13 px long, and a slider of one point.
+    #[test]
+    fn odd_maps_load_and_play_through() {
+        let text = "osu file format v14\n[General]\nAudioFilename: a.mp3\n[Difficulty]\nCircleSize:5\nApproachRate:9\nSliderMultiplier:2.1\nSliderTickRate:1\n\
+            [TimingPoints]\n0,500,4,2,1,20,1,0\n900,NaN,4,2,1,20,0,0\n1000,1E-120,4,2,1,20,1,0\n1900,NaN,4,2,1,20,1,0\n\
+            [HitObjects]\n100,100,1000,2,0,L|300:100,1,173985\n100,100,2000,12,0,1500\n100,100,3000,2,0,L|300:100,1,20300000000000\n100,100,4000,2,0,B,1,0\n100,100,5000,1,0\n";
+        let b = Beatmap::parse(text);
+        assert!(b.timing.iter().all(|t| t.beat_len.is_finite()) && b.timing.iter().filter(|t| t.uninherited).all(|t| t.beat_len >= 6.0));
+        // the slider too long to read is left out, as lazer does
+        assert_eq!(b.objects.len(), 4);
+        assert!(b.objects.iter().all(|o| o.end_time.is_finite() && o.end_time >= o.time));
+        let skin = std::sync::Arc::new(crate::skin::Skin::argon(true));
+        let sheet = std::sync::Arc::new(crate::skin::base_sheet(&skin, b.cs, 1.0));
+        let scene = crate::scene::Scene::new(std::sync::Arc::new(b), skin, sheet, None);
+        let mut frame = crate::scene::Frame::default();
+        for t in (0..7000).step_by(5) {
+            scene.build(t as f32, &mut frame);
+        }
     }
 }

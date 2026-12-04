@@ -53,7 +53,7 @@ fn fs_sprite(v: VOut) -> @location(0) vec4<f32> {
 }
 
 struct SIn {
-    @location(0) p: vec3<f32>,            // x, y (view units), d (0 on the path, 1 at the border)
+    @location(0) p: vec4<f32>,            // x, y (view units), offset from the path over the radius (length 0 on the path, 1 at the border)
     @location(1) border: vec4<f32>,
     @location(2) outer: vec4<f32>,
     @location(3) inner: vec4<f32>,
@@ -61,11 +61,15 @@ struct SIn {
 };
 struct SOut {
     @builtin(position) clip: vec4<f32>,
-    @location(0) d: f32,
+    @location(0) off: vec2<f32>,
     @location(1) border: vec4<f32>,
     @location(2) outer: vec4<f32>,
     @location(3) inner: vec3<f32>,
     @location(4) misc: vec4<f32>,
+};
+struct SFrag {
+    @location(0) color: vec4<f32>,
+    @builtin(frag_depth) depth: f32,
 };
 
 @vertex
@@ -73,8 +77,9 @@ fn vs_slider(i: SIn) -> SOut {
     let p = i.p.xy * g.scale.x + g.scale.yz;
     var o: SOut;
     // depth: each slider owns a slot, and inside it the path centre is nearest
-    o.clip = vec4<f32>(p.x / g.viewport.x * 2.0 - 1.0, 1.0 - p.y / g.viewport.y * 2.0, i.misc.z + i.p.z * i.misc.w, 1.0);
-    o.d = i.p.z;
+    // the depth is written per pixel from the exact distance (see slider_depth)
+    o.clip = vec4<f32>(p.x / g.viewport.x * 2.0 - 1.0, 1.0 - p.y / g.viewport.y * 2.0, i.misc.z, 1.0);
+    o.off = i.p.zw;
     o.border = i.border;
     o.outer = i.outer;
     o.inner = i.inner.rgb;
@@ -82,9 +87,19 @@ fn vs_slider(i: SIn) -> SOut {
     return o;
 }
 
+// each slider owns a depth slot, and inside it the path centre is nearest
+fn slider_depth(v: SOut) -> f32 {
+    return v.misc.z + length(v.off) * v.misc.w;
+}
+
+// the pre-pass and the colour pass share this entry point, so both write the very same depth
 @fragment
-fn fs_slider(v: SOut) -> @location(0) vec4<f32> {
-    let pos = 1.0 - v.d;
+fn fs_slider(v: SOut) -> SFrag {
+    return SFrag(slider_color(v), slider_depth(v));
+}
+
+fn slider_color(v: SOut) -> vec4<f32> {
+    let pos = 1.0 - length(v.off);
     let border_portion = v.border.w;
     let shadow_portion = v.outer.w;
     // one pixel of anti-aliasing on every inner edge (the outer silhouette is handled by multisampling)

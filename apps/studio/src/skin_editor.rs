@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use egui::{Align2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, Vec2};
 use engine::edit::{self, Fill, Grain, Op, Resample};
-use engine::restore::{AntiAlias, Dehalo, Denoise, DenoiseKind, Edge, LumaScale, Mask, Target};
+use engine::restore::{AntiAlias, Dehalo, Denoise, DenoiseKind, LumaScale, Mask, Target};
 use engine::img::Img;
 
 use crate::studio::{Msg, PickKind, Studio};
@@ -82,7 +82,7 @@ pub fn make_display(img: &Img, output: edit::Output) -> Display {
         img
     };
     // rounded as the saved file is (with the same dither), so that what is seen is what is saved; premultiplied for the screen
-    let rgba = edit::to_display_rgba8_with(src, output.dither && output.depth == edit::Depth::Bits8);
+    let rgba = edit::to_display_rgba8_with(src, output.dither);
     Display { size: [src.w, src.h], rgba }
 }
 
@@ -101,6 +101,8 @@ pub struct SkinEditor {
     pub packed_from: Option<PathBuf>,
     pub files: Vec<AssetFile>,
     pub filter: String,
+    /// The sub folders of the skin whose pictures are folded away in the list.
+    pub folded: std::collections::HashSet<String>,
     /// The picture being edited, as loaded, the edits, and what they make of it.
     pub current: Option<PathBuf>,
     pub source: Option<Arc<Img>>,
@@ -164,57 +166,263 @@ pub struct SkinEditor {
     presets_loaded: bool,
     /// Unsaved edit stacks stashed per picture path so switching pictures in a skin never drops work.
     stash: HashMap<PathBuf, (Vec<Op>, std::collections::HashSet<usize>, Vec<(Vec<Op>, std::collections::HashSet<usize>)>, Vec<(Vec<Op>, std::collections::HashSet<usize>)>, bool)>,
+    /// The files of the skin still being put in its folder (see `Filling`).
+    copying: Option<Arc<Filling>>,
+    /// Asked for while a page was being drawn (the Skin list: close the skin, or open another): done at the start of the next frame.
+    pub close_requested: bool,
+    pub open_requested: Option<PathBuf>,
+    /// Going between a picture's 1x and @2x keeps it the same size on the screen (`Config::pair_zoom`).
+    pub pair_zoom: bool,
+    /// Before (and the left of Split) shows the first original of the file, from `.skin-studio-backup`, instead of the file as it
+    /// was opened; `original` is that picture, for the file it belongs to.
+    pub compare_original: bool,
+    original: Option<(PathBuf, Option<Arc<Img>>)>,
+    /// There is a last batch to undo (`.skin-studio-backup/last-batch`; checked with the backups, not every frame).
+    pub last_batch: bool,
 }
 
 impl Default for SkinEditor {
     fn default() -> Self {
-        SkinEditor { dir: None, packed_from: None, files: vec![], filter: String::new(), current: None, source: None, ops: vec![], result: None, result_display: None, output: edit::Output::default(), page: SkinPage::Pictures, add_open: false, collapsed: Default::default(), slot: Arc::new(std::sync::Mutex::new(None)), running: Arc::new(std::sync::atomic::AtomicBool::new(false)), latest: Arc::new(std::sync::atomic::AtomicU64::new(0)), dims: vec![], gen: 0, busy: false, dirty: false, tex: [None, None], zoom: 0.0, pan: Vec2::ZERO, bg: Bg::Dark, show: Show::After, split: 0.5, keep_aspect: true, bufs: HashMap::new(), undo: vec![], redo: vec![], last_edit: None, thumbs: HashMap::new(), thumb_gen: 0, check_tex: None, backups: vec![], disabled: Default::default(), keep_edits: false, boost: false, scale_up_mode: Resample::Crisp, scan_running: false, scan_report: None, ini: Default::default(), creator: Default::default(), creator_tex: None, preset_name: String::new(), presets: vec![], presets_loaded: false, stash: HashMap::new() }
+        SkinEditor { dir: None, packed_from: None, files: vec![], filter: String::new(), folded: Default::default(), current: None, source: None, ops: vec![], result: None, result_display: None, output: edit::Output::default(), page: SkinPage::Pictures, add_open: false, collapsed: Default::default(), slot: Arc::new(std::sync::Mutex::new(None)), running: Arc::new(std::sync::atomic::AtomicBool::new(false)), latest: Arc::new(std::sync::atomic::AtomicU64::new(0)), dims: vec![], gen: 0, busy: false, dirty: false, tex: [None, None], zoom: 0.0, pan: Vec2::ZERO, bg: Bg::Dark, show: Show::After, split: 0.5, keep_aspect: true, bufs: HashMap::new(), undo: vec![], redo: vec![], last_edit: None, thumbs: HashMap::new(), thumb_gen: 0, check_tex: None, backups: vec![], disabled: Default::default(), keep_edits: false, boost: false, scale_up_mode: Resample::Crisp, scan_running: false, scan_report: None, ini: Default::default(), creator: Default::default(), creator_tex: None, preset_name: String::new(), presets: vec![], presets_loaded: false, stash: HashMap::new(), copying: None, close_requested: false, open_requested: None, pair_zoom: true, compare_original: false, original: None, last_batch: false }
     }
 }
 
-/// The size of a PNG from its header.
-fn png_size(path: &Path) -> Option<(u32, u32)> {
-    let f = std::fs::File::open(path).ok()?;
-    let r = png::Decoder::new(std::io::BufReader::new(f)).read_info().ok()?;
-    let i = r.info();
-    Some((i.width, i.height))
+/// Whether two pictures are the 1x and the @2x of one element (`name.png` and `name@2x.png` in one folder).
+fn is_pair(a: &Path, b: &Path) -> bool {
+    let base = |p: &Path| {
+        let stem = p.file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+        match stem.strip_suffix("@2x") {
+            Some(s) => (s.to_string(), true),
+            None => (stem, false),
+        }
+    };
+    let ((sa, a2), (sb, b2)) = (base(a), base(b));
+    a.parent() == b.parent() && sa == sb && a2 != b2
 }
 
-/// Every picture of a skin folder (the folder itself and one level of folders below it), by name.
+/// Whether two pictures are frames of one animation at one resolution (`hitcircleoverlay-0.png` and `hitcircleoverlay-3.png`).
+fn is_frame_sibling(a: &Path, b: &Path) -> bool {
+    let part = |p: &Path| engine::elements::split_name(&p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+    let ((ba, fa, ha), (bb, fb, hb)) = (part(a), part(b));
+    a.parent() == b.parent() && ba == bb && ha == hb && fa.is_some() && fb.is_some() && fa != fb
+}
+
+/// How many pixels of a picture one of `from`'s is (2 from a 1x picture to an @2x one, 0.5 back, 1 between two of one resolution).
+fn resolution_ratio(from: &Path, to: &Path) -> f32 {
+    let hd = |p: &Path| p.file_stem().is_some_and(|s| s.to_string_lossy().to_lowercase().ends_with("@2x"));
+    match (hd(from), hd(to)) {
+        (false, true) => 2.0,
+        (true, false) => 0.5,
+        _ => 1.0,
+    }
+}
+
+/// The path of the 1x of an @2x picture (`None` for a picture that is not an @2x).
+fn one_x_of(path: &Path) -> Option<PathBuf> {
+    let stem = path.file_stem()?.to_string_lossy().to_string();
+    let base = stem.strip_suffix("@2x").or_else(|| stem.strip_suffix("@2X"))?;
+    Some(path.with_file_name(format!("{base}.png")))
+}
+
+/// Writes the 1x of an @2x picture next to it, area-averaged down to half the size (the first original of a 1x it replaces is kept in
+/// `.skin-studio-backup`). Returns where it went.
+fn write_1x(path_2x: &Path, img: &Img, output: edit::Output) -> Result<PathBuf, String> {
+    let dest = one_x_of(path_2x).ok_or("not an @2x picture")?;
+    back_up_once(&dest)?;
+    let small = edit::resize(img, img.w.div_ceil(2).max(1), img.h.div_ceil(2).max(1), Resample::Smooth);
+    edit::save_png_with(&dest, &small, output)?;
+    Ok(dest)
+}
+
+/// Copies a file into `.skin-studio-backup` next to it, unless the first original is there already.
+fn back_up_once(path: &Path) -> Result<(), String> {
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+        let kept = dir.join(".skin-studio-backup").join(name);
+        if path.is_file() && !kept.exists() {
+            std::fs::create_dir_all(dir.join(".skin-studio-backup")).map_err(|e| e.to_string())?;
+            std::fs::copy(path, &kept).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// The thumbnails being made are those of this list (`SkinEditor::thumb_gen`); older workers stop.
+static THUMB_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Every picture of a skin folder (the folder itself and one level of folders below it), by name. Only the folder is read: the sizes
+/// come with the thumbnails (`got_thumb`).
 fn list_pngs(dir: &Path) -> Vec<AssetFile> {
     let mut out = vec![];
     let mut visit = |d: &Path, prefix: &str| {
         if let Ok(rd) = std::fs::read_dir(d) {
             for e in rd.flatten() {
-                let p = e.path();
                 let name = e.file_name().to_string_lossy().to_string();
-                if p.is_file() && name.to_lowercase().ends_with(".png") {
-                    out.push(AssetFile { name: format!("{prefix}{name}"), size: png_size(&p), path: p });
+                if e.file_type().is_ok_and(|t| t.is_file()) && name.to_lowercase().ends_with(".png") {
+                    out.push(AssetFile { name: format!("{prefix}{name}"), size: None, path: e.path() });
                 }
             }
         }
     };
     visit(dir, "");
     if let Ok(rd) = std::fs::read_dir(dir) {
-        let subs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.'))).collect();
+        let subs: Vec<PathBuf> = rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_dir()) && !e.file_name().to_string_lossy().starts_with('.')).map(|e| e.path()).collect();
         for s in subs {
             let prefix = format!("{}/", s.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
             visit(&s, &prefix);
         }
     }
-    out.sort_by_key(|a| a.name.to_lowercase());
+    sort_files(&mut out);
     out
 }
 
-/// Unpack an .osk (or .zip) next to the other temporary files, into a folder of its own that is kept between runs.
-fn unpack(osk: &Path) -> Result<PathBuf, String> {
+/// The pictures of the skin itself first, then those of each sub folder (fonts, numbers...) together.
+fn sort_files(out: &mut [AssetFile]) {
+    out.sort_by_key(|a| {
+        let n = a.name.to_lowercase();
+        match n.rsplit_once('/') {
+            Some((folder, file)) => (1, folder.to_string(), file.to_string()),
+            None => (0, String::new(), n),
+        }
+    });
+}
+
+/// The same list as `list_pngs` gives once they are there, from the files that are going to be put in `dir` (`Filling`).
+fn planned_pngs<'a>(dir: &Path, dests: impl Iterator<Item = &'a PathBuf>) -> Vec<AssetFile> {
+    let mut out: Vec<AssetFile> = dests
+        .filter_map(|to| {
+            let rel: Vec<String> = to.strip_prefix(dir).ok()?.components().map(|c| c.as_os_str().to_string_lossy().to_string()).collect();
+            let name = match rel.as_slice() {
+                [file] => file.clone(),
+                [sub, file] if !sub.starts_with('.') => format!("{sub}/{file}"),
+                _ => return None,
+            };
+            name.to_lowercase().ends_with(".png").then(|| AssetFile { name, size: None, path: to.clone() })
+        })
+        .collect();
+    sort_files(&mut out);
+    out
+}
+
+/// Where a file of a skin that is still being put in its folder comes from: a file of osu!lazer's store, or an entry of an .osk
+/// (its index and size).
+enum Src {
+    File(PathBuf),
+    Zip(usize, u64),
+}
+
+/// A skin opened before its files are all in its folder: one of osu!lazer's (copied out of its store) or an .osk (unpacked). It
+/// opens at once from its list of files; the thumbnail workers put the files in place, a picture opened first is put there when
+/// it is opened, and packing or scanning the skin puts the rest there first. A stamp marks the folder done.
+pub struct Filling {
+    archive: Option<PathBuf>,
+    jobs: Vec<(Src, PathBuf)>,
+    stamp: PathBuf,
+}
+
+type Zip = zip::ZipArchive<std::fs::File>;
+
+impl Filling {
+    /// One file. `zip` is the archive open on this thread (opened the first time it is needed). A file already there stays (it is
+    /// done, or an edit of it); a file is written under another name and renamed, so a file cut short never looks done.
+    fn put(&self, zip: &mut Option<Zip>, src: &Src, to: &Path) -> Result<(), String> {
+        match src {
+            Src::File(s) => game::realm::copy_file(s, to),
+            Src::Zip(i, _) => {
+                if to.exists() {
+                    return Ok(());
+                }
+                if zip.is_none() {
+                    let osk = self.archive.as_deref().ok_or("no archive")?;
+                    let f = std::fs::File::open(osk).map_err(|e| format!("{}: {e}", osk.display()))?;
+                    *zip = Some(zip::ZipArchive::new(f).map_err(|e| format!("{}: {e}", osk.display()))?);
+                }
+                let mut entry = zip.as_mut().unwrap().by_index(*i).map_err(|e| e.to_string())?;
+                if let Some(p) = to.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
+                }
+                let part = game::realm::partial_name(to);
+                let mut out = std::fs::File::create(&part).map_err(|e| format!("{}: {e}", part.display()))?;
+                std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+                drop(out);
+                std::fs::rename(&part, to).map_err(|e| format!("{}: {e}", to.display()))
+            }
+        }
+    }
+
+    /// Every file still missing, on a few threads, and the stamp.
+    pub fn finish(&self) -> Result<(), String> {
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        std::thread::scope(|s| {
+            let workers: Vec<_> = (0..worker_count())
+                .map(|_| {
+                    s.spawn(|| -> Result<(), String> {
+                        let mut zip = None;
+                        while let Some((src, to)) = self.jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                            self.put(&mut zip, src, to)?;
+                        }
+                        Ok(())
+                    })
+                })
+                .collect();
+            workers.into_iter().try_for_each(|w| w.join().unwrap_or_else(|_| Err("stopped".into())))
+        })?;
+        std::fs::write(&self.stamp, b"").map_err(|e| e.to_string())
+    }
+}
+
+fn worker_count() -> usize {
+    std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(1, 8)
+}
+
+/// The skins inside a folder that is not a skin itself but holds several (osu!stable's Skins folder): its sub folders that have a
+/// skin.ini or pictures. Empty for a skin folder.
+pub fn skins_inside(dir: &Path) -> Vec<PathBuf> {
+    let is_png = |p: &Path| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    let Ok(rd) = std::fs::read_dir(dir) else { return vec![] };
+    let entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
+    let own = entries.iter().any(|p| p.is_file() && (is_png(p) || p.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("skin.ini"))));
+    if own {
+        return vec![];
+    }
+    let mut skins: Vec<PathBuf> = entries
+        .into_iter()
+        .filter(|p| p.is_dir() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')))
+        .filter(|p| std::fs::read_dir(p).is_ok_and(|rd| rd.flatten().any(|e| {
+            let q = e.path();
+            q.is_file() && (is_png(&q) || e.file_name().to_string_lossy().eq_ignore_ascii_case("skin.ini"))
+        })))
+        .collect();
+    skins.sort_by_key(|p| p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default());
+    // a skin with one sub folder of pictures (fonts/) is still one skin
+    if skins.len() < 2 {
+        return vec![];
+    }
+    skins
+}
+
+/// An .osk (or .zip) is unpacked next to the other temporary files, into a folder of its own that is kept between runs: while the
+/// .osk has not changed since it was unpacked (a stamp in the folder says when), that folder is used as it is. Else the folder is
+/// emptied and what the archive holds becomes a `Filling`.
+fn osk_folder(osk: &Path) -> Result<(PathBuf, Option<Filling>), String> {
     let stem = osk.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "skin".into());
     let dir = std::env::temp_dir().join("skinstudio").join("edit").join(stem);
+    let stamp = dir.join(".skin-studio-unpacked");
+    let time = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    if time(&stamp).zip(time(osk)).is_some_and(|(s, o)| s >= o) {
+        return Ok((dir, None));
+    }
     let _ = std::fs::remove_dir_all(&dir);
     let f = std::fs::File::open(osk).map_err(|e| format!("{}: {e}", osk.display()))?;
     let mut zip = zip::ZipArchive::new(f).map_err(|e| format!("{}: {e}", osk.display()))?;
-    zip.extract(&dir).map_err(|e| e.to_string())?;
-    Ok(dir)
+    let mut jobs = Vec::new();
+    for i in 0..zip.len() {
+        let e = zip.by_index_raw(i).map_err(|e| e.to_string())?;
+        // (a name that would leave the folder is left out)
+        if let Some(rel) = e.enclosed_name().filter(|_| !e.is_dir()) {
+            jobs.push((Src::Zip(i, e.size()), dir.join(rel)));
+        }
+    }
+    Ok((dir, Some(Filling { archive: Some(osk.to_path_buf()), jobs, stamp })))
 }
 
 /// What a list of edits makes of a picture, and the size after each edit.
@@ -241,16 +449,38 @@ fn compute_until(source: &Img, ops: &[Op], disabled: &std::collections::HashSet<
 
 impl SkinEditor {
     // ------------------------------------------------------------------------------------------------------------ opening
-    /// Open a skin: a folder, or an .osk that is unpacked first.
+    /// Open a skin: a folder, or an .osk that is unpacked first. A skin whose files are not in its folder yet (one of osu!lazer's
+    /// not copied out before, an .osk not unpacked before) opens at once from its list of files (see `Filling`).
     pub fn open_skin(&mut self, path: &Path) -> Result<(), String> {
-        let (dir, packed) = if path.is_dir() { (path.to_path_buf(), None) } else { (unpack(path)?, Some(path.to_path_buf())) };
-        self.files = list_pngs(&dir);
+        let (dir, packed, filling) = if let Some(jobs) = crate::paths::skin_copy_plan(path) {
+            let jobs = jobs.into_iter().map(|(s, t)| (Src::File(s), t)).collect();
+            (path.to_path_buf(), None, Some(Filling { archive: None, jobs, stamp: game::realm::skin_copied_stamp(path) }))
+        } else if path.is_dir() {
+            (path.to_path_buf(), None, None)
+        } else {
+            let (dir, filling) = osk_folder(path)?;
+            (dir, Some(path.to_path_buf()), filling)
+        };
+        self.files = match &filling {
+            Some(f) => {
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                // skin.ini is read right away, so it comes first
+                let mut zip = None;
+                for (src, to) in f.jobs.iter().filter(|(_, to)| to.file_name().is_some_and(|n| n.eq_ignore_ascii_case("skin.ini"))) {
+                    f.put(&mut zip, src, to)?;
+                }
+                planned_pngs(&dir, f.jobs.iter().map(|(_, to)| to))
+            }
+            None => list_pngs(&dir),
+        };
+        self.copying = filling.map(Arc::new);
         self.ini = crate::skin_ini::SkinIniDoc::load_from_dir(&dir);
         self.creator.select_kind(self.creator.doc.kind, Some(&dir));
         self.scan_report = None;
         self.dir = Some(dir);
         self.packed_from = packed;
         self.filter.clear();
+        self.folded.clear();
         self.page = SkinPage::Pictures;
         self.stash.clear();
         self.clear_picture();
@@ -258,15 +488,99 @@ impl SkinEditor {
         Ok(())
     }
 
+    /// A skin whose files are still being put in its folder (packing or scanning it finishes that first, on its worker).
+    pub fn filling(&self) -> Option<Arc<Filling>> {
+        self.copying.clone()
+    }
+
+    /// A picture of a skin still being filled: put in place now, if the workers have not got to it.
+    fn copy_now(&self, path: &Path) -> Result<(), String> {
+        if let Some(f) = &self.copying {
+            if let Some((src, to)) = f.jobs.iter().find(|(_, to)| to == path) {
+                f.put(&mut None, src, to)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// How many files, and how many bytes, an .osk of the skin holds (its hidden files and folders stay out, as in `pack_osk`). A
+    /// skin still being filled is counted from what is put in it.
+    pub fn pack_size(&self) -> (usize, u64) {
+        if let Some(f) = &self.copying {
+            let size = |src: &Src| match src {
+                Src::File(p) => std::fs::metadata(p).map(|m| m.len()).unwrap_or(0),
+                Src::Zip(_, n) => *n,
+            };
+            return (f.jobs.len(), f.jobs.iter().map(|(s, _)| size(s)).sum());
+        }
+        let (mut n, mut bytes) = (0, 0);
+        let mut stack: Vec<PathBuf> = self.dir.iter().cloned().collect();
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                if e.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                match e.metadata() {
+                    Ok(m) if m.is_dir() => stack.push(e.path()),
+                    Ok(m) => {
+                        n += 1;
+                        bytes += m.len();
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        (n, bytes)
+    }
+
+    /// Whether pictures other than the open one have edits not saved yet.
+    pub fn has_stash(&self) -> bool {
+        self.stash.values().any(|s| s.4)
+    }
+
+    /// Close the skin (or the picture opened on its own): the editor is back to "No skin open".
+    pub fn close_skin(&mut self) {
+        self.dir = None;
+        self.packed_from = None;
+        self.copying = None;
+        self.files.clear();
+        self.ini = crate::skin_ini::SkinIniDoc::defaults();
+        self.creator.select_kind(self.creator.doc.kind, None);
+        self.scan_report = None;
+        self.filter.clear();
+        self.folded.clear();
+        self.page = SkinPage::Pictures;
+        self.stash.clear();
+        self.clear_picture();
+        self.backups.clear();
+        // thumbnails still on their way are of the skin that was closed
+        self.thumb_gen += 1;
+        THUMB_GEN.store(self.thumb_gen, std::sync::atomic::Ordering::Relaxed);
+        self.thumbs.clear();
+    }
+
+    /// The first original of the open picture, from `.skin-studio-backup` (`None` when it has none: it was never saved over). Read
+    /// once per picture; `refresh_backups` forgets it, as a save may have just made it.
+    fn original_picture(&mut self) -> Option<Arc<Img>> {
+        let cur = self.current.clone()?;
+        if self.original.as_ref().is_none_or(|(p, _)| *p != cur) {
+            let kept = cur.parent()?.join(".skin-studio-backup").join(cur.file_name()?);
+            self.original = Some((cur, edit::load_png(&kept).ok().map(Arc::new)));
+        }
+        self.original.as_ref().and_then(|(_, im)| im.clone())
+    }
+
     pub fn refresh_backups(&mut self) {
         self.backups.clear();
+        self.original = None;
+        self.last_batch = self.dir.as_ref().is_some_and(|d| d.join(".skin-studio-backup").join("last-batch").is_dir());
         let Some(dir) = self.dir.clone() else { return };
         let mut scan_dir = |parent: &Path, prefix: &str| {
             let bdir = parent.join(".skin-studio-backup");
             if let Ok(rd) = std::fs::read_dir(&bdir) {
                 for e in rd.flatten() {
                     let bp = e.path();
-                    if bp.is_file() {
+                    if e.file_type().is_ok_and(|t| t.is_file()) {
                         let fname = e.file_name().to_string_lossy().to_string();
                         let shown = if prefix.is_empty() { fname.clone() } else { format!("{prefix}/{fname}") };
                         self.backups.push((shown, bp, parent.join(&fname)));
@@ -276,11 +590,11 @@ impl SkinEditor {
         };
         scan_dir(&dir, "");
         if let Ok(rd) = std::fs::read_dir(&dir) {
+            // (the entry's own type: asking the path reads the disk again for every file)
             for e in rd.flatten() {
-                let p = e.path();
                 let name = e.file_name().to_string_lossy().to_string();
-                if p.is_dir() && !name.starts_with('.') {
-                    scan_dir(&p, &name);
+                if e.file_type().is_ok_and(|t| t.is_dir()) && !name.starts_with('.') {
+                    scan_dir(&e.path(), &name);
                 }
             }
         }
@@ -311,6 +625,7 @@ impl SkinEditor {
             }
         }
         self.refresh_files(tx, ctx);
+        self.refresh_backups();
         if let Some(cur) = self.current.clone() {
             if modified.iter().any(|p| p == &cur) {
                 self.current = None;
@@ -357,8 +672,11 @@ impl SkinEditor {
             self.page = SkinPage::Edits;
             return Ok(());
         }
+        self.copy_now(path)?;
         let img = edit::load_png(path)?;
         let carry_ops = if self.keep_edits { Some((self.ops.clone(), self.disabled.clone())) } else { None };
+        // the picture open until now and its width, to keep the view of a 1x / @2x pair
+        let prev_pic = self.current.clone().zip(self.source.as_ref().map(|s| s.w));
         // Stash outgoing picture's unsaved edits only when dirty (saved edits are already baked into disk).
         if let Some(prev) = self.current.clone() {
             if self.dirty {
@@ -400,8 +718,16 @@ impl SkinEditor {
             self.disabled.clear();
             self.dirty = false;
         }
-        self.zoom = 0.0;
-        self.pan = Vec2::ZERO;
+        // going between a picture's 1x and @2x, or between the frames of an animation, keeps it where it was on the screen (the zoom
+        // doubles or halves); else it is fit anew
+        let paired = self.pair_zoom && prev_pic.as_ref().is_some_and(|(p, _)| is_pair(p, path) || is_frame_sibling(p, path));
+        if paired && self.zoom != 0.0 {
+            let (_, prev_w) = prev_pic.unwrap();
+            self.zoom *= prev_w as f32 / self.source.as_ref().map_or(1, |s| s.w).max(1) as f32;
+        } else if !paired {
+            self.zoom = 0.0;
+            self.pan = Vec2::ZERO;
+        }
         self.bufs.clear();
         match ctx_tx {
             Some((tx, ctx)) => self.recompute(tx, ctx),
@@ -428,28 +754,74 @@ impl SkinEditor {
 
     // ------------------------------------------------------------------------------------------------------------ editing
     // ------------------------------------------------------------------------------------------------------------ thumbnails
-    /// Make small pictures of every file of the list, in the background, one after the other as the list is ordered.
+    /// Make small pictures of every file of the list, in the background on a few threads, roughly in the order of the list. Each
+    /// brings the picture's size with it. A skin still being filled (`Filling`) is filled by the same workers: each picture just
+    /// before its thumbnail, the other files (sounds, skin.ini...) after, and the stamp when all of it is there.
     pub fn load_thumbs(&mut self, tx: &Sender<Msg>, ctx: &egui::Context) {
         self.thumb_gen += 1;
         self.thumbs.clear();
         let gen = self.thumb_gen;
-        let paths: Vec<PathBuf> = self.files.iter().map(|f| f.path.clone()).collect();
+        THUMB_GEN.store(gen, std::sync::atomic::Ordering::Relaxed);
+        // (what it is, where it goes, whether it is a picture of the list): the pictures in the order of the list, then the rest
+        let copying = self.copying.clone();
+        let mut work: Vec<(Option<usize>, PathBuf, bool)> = Vec::new();
+        match &copying {
+            Some(f) => {
+                let job_of: HashMap<&Path, usize> = f.jobs.iter().enumerate().map(|(i, (_, t))| (t.as_path(), i)).collect();
+                work.extend(self.files.iter().map(|x| (job_of.get(x.path.as_path()).copied(), x.path.clone(), true)));
+                let listed: std::collections::HashSet<&Path> = self.files.iter().map(|x| x.path.as_path()).collect();
+                work.extend(f.jobs.iter().enumerate().filter(|(_, (_, t))| !listed.contains(t.as_path())).map(|(i, (_, t))| (Some(i), t.clone(), false)));
+            }
+            None => work.extend(self.files.iter().map(|x| (None, x.path.clone(), true))),
+        }
         let (tx, ctx) = (tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            for p in paths {
-                if let Ok(img) = edit::load_png(&p) {
-                    let (size, rgba) = thumbnail(&img, 48);
-                    if tx.send(Msg::SkinThumb(gen, p, size, rgba)).is_err() {
-                        return;
-                    }
-                    ctx.request_repaint();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let failed = std::sync::atomic::AtomicBool::new(false);
+            std::thread::scope(|s| {
+                for _ in 0..worker_count() {
+                    s.spawn(|| {
+                        let mut zip = None;
+                        loop {
+                            // a list of another skin (or none) replaced this one: stop
+                            if THUMB_GEN.load(std::sync::atomic::Ordering::Relaxed) != gen {
+                                failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                return;
+                            }
+                            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let Some((job, p, picture)) = work.get(i) else { return };
+                            if let (Some(f), Some(j)) = (&copying, job) {
+                                let (src, to) = &f.jobs[*j];
+                                if f.put(&mut zip, src, to).is_err() {
+                                    failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    continue;
+                                }
+                            }
+                            if !picture {
+                                continue;
+                            }
+                            if let Ok(img) = edit::load_png(p) {
+                                let (size, rgba) = thumbnail(&img, 48);
+                                if tx.send(Msg::SkinThumb(gen, p.clone(), (img.w as u32, img.h as u32), size, rgba)).is_err() {
+                                    return;
+                                }
+                                ctx.request_repaint();
+                            }
+                        }
+                    });
                 }
+            });
+            if let Some(f) = copying.filter(|_| !failed.load(std::sync::atomic::Ordering::Relaxed)) {
+                let _ = std::fs::write(&f.stamp, b"");
             }
         });
     }
 
-    pub fn got_thumb(&mut self, ctx: &egui::Context, gen: u64, path: PathBuf, size: [usize; 2], rgba: Vec<u8>) {
+    pub fn got_thumb(&mut self, ctx: &egui::Context, gen: u64, path: PathBuf, dims: (u32, u32), size: [usize; 2], rgba: Vec<u8>) {
         if gen == self.thumb_gen && rgba.len() == size[0] * size[1] * 4 {
+            if let Some(f) = self.files.iter_mut().find(|f| f.path == path) {
+                f.size = Some(dims);
+            }
             let t = ctx.load_texture("skin-thumb", egui::ColorImage::from_rgba_premultiplied(size, &rgba), egui::TextureOptions::LINEAR);
             self.thumbs.insert(path, (t, size));
         }
@@ -563,14 +935,7 @@ impl SkinEditor {
     /// Write the picture as it is now over the file it came from, keeping the first original in `.skin-studio-backup` next to it.
     pub fn save(&mut self) -> Result<PathBuf, String> {
         let path = self.current.clone().ok_or("There is no picture open")?;
-        if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
-            let backup = dir.join(".skin-studio-backup");
-            let kept = backup.join(name);
-            if path.is_file() && !kept.exists() {
-                std::fs::create_dir_all(&backup).map_err(|e| e.to_string())?;
-                std::fs::copy(&path, &kept).map_err(|e| e.to_string())?;
-            }
-        }
+        back_up_once(&path)?;
         self.save_as(&path)?;
         self.refresh_backups();
         Ok(path)
@@ -586,21 +951,20 @@ impl SkinEditor {
         Ok(())
     }
 
-    /// Pack the skin folder into an .osk.
-    pub fn export_osk(&self, dest: &Path) -> Result<usize, String> {
+    /// Pack a skin folder into an .osk (its hidden files and folders, the backups among them, stay out). It can run on a worker.
+    pub fn pack_osk(dir: &Path, dest: &Path) -> Result<usize, String> {
         use std::io::Write;
-        let dir = self.dir.as_ref().ok_or("There is no skin open")?;
         let f = std::fs::File::create(dest).map_err(|e| format!("{}: {e}", dest.display()))?;
         let mut zip = zip::ZipWriter::new(f);
         let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
         let mut count = 0;
-        let mut stack = vec![dir.clone()];
+        let mut stack = vec![dir.to_path_buf()];
         while let Some(d) = stack.pop() {
             for e in std::fs::read_dir(&d).map_err(|e| e.to_string())?.flatten() {
                 let p = e.path();
                 let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with('.') {
-                    continue; // the backup folder and other hidden things stay out
+                if name.starts_with('.') || name.ends_with(".part") {
+                    continue; // the backup folder and other hidden things stay out, and a file being written (see `Filling::put`)
                 }
                 if p.is_dir() {
                     stack.push(p);
@@ -642,94 +1006,90 @@ impl SkinEditor {
 
 // ==================================================================================================================== toolbar
 /// What the toolbar shows while the skin editor is open.
-pub fn toolbar(ui: &mut Ui, st: &mut Studio, right: f32) {
-    ui.spacing_mut().item_spacing.x = 8.0; // the pills of neighbouring buttons need air between them
-    let can_save = st.skin_ed.current.is_some();
+/// The skin editor's part of the toolbar: opening and saving in a File menu (with a dot while something is unsaved), and Export.
+pub fn toolbar(ui: &mut Ui, st: &mut Studio, _right: f32) {
     let has_dir = st.skin_ed.dir.is_some();
-    // (label, kind, enabled, how long it stays when the bar is narrow: the larger, the sooner it goes into the "More" menu)
-    let items: [(&str, Kind, bool, u8); 6] = [("Open skin", Kind::Ghost, true, 0), ("Open folder", Kind::Ghost, true, 3), ("Open picture", Kind::Ghost, true, 2), ("Save", Kind::Ghost, can_save, 0), ("Save as", Kind::Ghost, can_save, 4), ("Export .osk", Kind::Accent, has_dir, 1)];
-    let font = FontId::new(15.0, th::semibold());
-    let width = |ui: &Ui, label: &str| ui.painter().layout_no_wrap(label.to_string(), font.clone(), CONTENT1).size().x + 28.0 + 8.0;
-    let widths: Vec<f32> = items.iter().map(|i| width(ui, i.0)).collect();
-    let more_w = width(ui, "More");
-    let budget = right - ui.cursor().left() - 40.0; // (the gaps between the groups, and the dot of unsaved changes)
-    let mut shown = [true; 6];
-    let total = |shown: &[bool; 6]| -> f32 { widths.iter().zip(shown).filter(|(_, s)| **s).map(|(w, _)| w).sum::<f32>() + if shown.iter().any(|s| !*s) { more_w } else { 0.0 } };
-    while total(&shown) > budget {
-        // the one that goes first is the one that matters least that is still there
-        let Some(k) = (0..6).filter(|k| shown[*k]).max_by_key(|k| items[*k].3) else { break };
-        if items[k].3 == 0 && (0..6).filter(|k| shown[*k]).all(|k| items[k].3 == 0) {
-            break;
-        }
-        shown[k] = false;
+    let can_save = st.skin_ed.current.is_some() || has_dir;
+    let dirty = st.skin_ed.dirty || st.skin_ed.ini.dirty || st.skin_ed.creator.dirty || !st.skin_ed.stash.is_empty();
+    let resp = th::button(ui, "File", Kind::Ghost, true);
+    if dirty {
+        let d = Pos2::new(resp.rect.right() - 7.0, resp.rect.top() + 8.0);
+        ui.painter().circle_filled(d, 3.5, Color32::from_rgb(0xff, 0xad, 0x4d));
     }
-    let tips: [&str; 6] = [
-        "Open a skin archive (.osk or .zip)",
-        "Open a skin folder",
-        "Open a single PNG picture",
-        "Save over the current file (Ctrl+S)",
-        "Save as a new file (Ctrl+Shift+S)",
-        "Pack this skin folder into an .osk",
-    ];
+    let resp = if dirty { resp.on_hover_text("Unsaved changes") } else { resp };
     let mut clicked: Option<usize> = None;
-    for (k, (label, kind, enabled, _)) in items.iter().enumerate() {
-        if !shown[k] {
-            continue;
-        }
-        if k == 3 || k == 5 {
-            ui.add_space(10.0); // opening and saving are two groups, and Export is apart
-        }
-        if th::button(ui, label, *kind, *enabled).on_hover_text(tips[k]).clicked() {
-            clicked = Some(k);
-        }
-        if k == 3 && (st.skin_ed.dirty || st.skin_ed.ini.dirty || st.skin_ed.creator.dirty || !st.skin_ed.stash.is_empty()) {
-            let (d, resp) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
-            resp.on_hover_text("Unsaved changes");
-            ui.painter().circle_filled(d.center(), 3.5, Color32::from_rgb(0xff, 0xad, 0x4d));
-        }
-    }
-    if shown.iter().any(|s| !*s) {
-        let resp = th::button(ui, "More", Kind::Ghost, true);
-        egui::Popup::menu(&resp).gap(4.0).show(|ui| {
-            ui.set_min_width(150.0);
-            for (k, (label, _, enabled, _)) in items.iter().enumerate() {
-                if shown[k] {
-                    continue;
-                }
-                let (r, mut resp) = ui.allocate_exact_size(Vec2::new(ui.available_width().max(140.0), 30.0), Sense::click());
-                if *enabled {
-                    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                }
-                if resp.hovered() && *enabled {
-                    ui.painter().rect_filled(r, CornerRadius::same(4), DARK3);
-                }
-                ui.painter().text(r.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, label, FontId::new(14.5, FontFamily::Proportional), if *enabled { CONTENT1 } else { LIGHT3 });
-                if resp.clicked() && *enabled {
-                    clicked = Some(k);
-                    ui.close();
-                }
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).gap(6.0).show(|ui| {
+        ui.set_width(270.0);
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        let items: [(&str, &str, &str, bool); 6] = [
+            ("Open a skin (.osk)...", "", "A skin archive (.osk or .zip)", true),
+            ("Open a skin folder...", "", "A skin's folder", true),
+            ("Open a picture...", "", "A single PNG picture", true),
+            ("Save", "Ctrl+S", "Save what is open on this page", can_save),
+            ("Save as...", "Ctrl+Shift+S", "Save the picture as a new file", st.skin_ed.current.is_some()),
+            ("Close skin", "", "Close the skin (unsaved changes are dropped)", can_save),
+        ];
+        for (k, (label, keys, tip, enabled)) in items.into_iter().enumerate() {
+            if k == 3 || k == 5 {
+                ui.add_space(4.0);
             }
-        });
+            if crate::ui::menu_row(ui, label, keys, tip, enabled) {
+                clicked = Some(k);
+                ui.close();
+            }
+        }
+    });
+    ui.add_space(10.0);
+    if th::button(ui, "Export .osk", Kind::Accent, has_dir).on_hover_text("Pack this skin folder into an .osk").clicked() {
+        clicked = Some(6);
     }
     match clicked {
         Some(0) => st.pick(PickKind::SkinEditSkin),
         Some(1) => st.pick(PickKind::SkinEditSkinFolder),
         Some(2) => st.pick(PickKind::SkinEditPicture),
-        Some(3) => do_save(st),
+        Some(3) => save_page(st),
         Some(4) => st.pick(PickKind::SkinEditSaveAs),
-        Some(5) => st.pick(PickKind::SkinEditExportOsk),
+        Some(5) => st.skin_ed.close_skin(),
+        Some(6) => st.export_skin(),
         _ => {}
+    }
+}
+
+/// Saves what the page that is open is about: skin.ini, the element being created, or the picture (Ctrl+S and File > Save).
+pub fn save_page(st: &mut Studio) {
+    if st.skin_ed.page == SkinPage::Ini && st.skin_ed.dir.is_some() {
+        do_save_ini(st);
+    } else if st.skin_ed.page == SkinPage::Create && st.skin_ed.dir.is_some() {
+        do_save_creator(st);
+    } else if st.skin_ed.current.is_some() {
+        do_save(st);
+    } else if st.skin_ed.ini.dirty && st.skin_ed.dir.is_some() {
+        do_save_ini(st);
     }
 }
 
 pub fn do_save(st: &mut Studio) {
     match st.skin_ed.save() {
         Ok(p) => {
+            let mut msg = format!("Saved {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            // an @2x brings its 1x along, so the two do not drift apart
+            if st.cfg.save_1x && one_x_of(&p).is_some() {
+                let img = st.skin_ed.result.clone().or_else(|| st.skin_ed.source.clone());
+                match img.map(|im| write_1x(&p, &im, st.skin_ed.output)) {
+                    Some(Ok(one)) => {
+                        msg += " and its 1x";
+                        let (tx, ctx) = (st.tx.clone(), st.ctx.clone());
+                        st.skin_ed.after_disk_mutation(&[one], None, &tx, &ctx);
+                    }
+                    Some(Err(e)) => msg += &format!(" (the 1x could not be written: {e})"),
+                    None => {}
+                }
+            }
             if st.skin_ed.dir.is_some() && st.skin_ed.dir == st.current_skin_folder() {
                 st.load_session = true;
                 st.reroll_map = false;
             }
-            st.status = format!("Saved {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            st.status = msg;
         }
         Err(e) => st.status = format!("Could not save: {e}"),
     }
@@ -773,7 +1133,7 @@ pub fn title(st: &Studio) -> String {
     let full = match (&st.skin_ed.current, &st.skin_ed.dir) {
         (Some(p), _) => p.to_string_lossy().to_string(),
         (None, Some(d)) => d.to_string_lossy().to_string(),
-        _ => "No skin open".to_string(),
+        _ => String::new(),
     };
     full
 }
@@ -785,6 +1145,18 @@ const SIDEBAR_W: f32 = 152.0;
 /// The whole skin editor under the toolbar: a panel on the left that is laid out like the one of the Followpoints tab (a rail of pages and the
 /// page next to it), the picture on the right.
 pub fn draw(root: &mut Ui, st: &mut Studio) {
+    // (the 1x / @2x switch in the Zoom menu is kept with the other choices)
+    if st.skin_ed.pair_zoom != st.cfg.pair_zoom {
+        st.cfg.pair_zoom = st.skin_ed.pair_zoom;
+        st.cfg.save();
+    }
+    // what the Skin list asked for in the last frame
+    if std::mem::take(&mut st.skin_ed.close_requested) {
+        st.skin_ed.close_skin();
+    }
+    if let Some(p) = st.skin_ed.open_requested.take() {
+        open_preview_skin(st, &p);
+    }
     // Ctrl+Z/Y for the edit list, plus canvas shortcuts (F/0 = Fit, 1 = 100%, B/\ = Before/After, S = Split) when not typing or in a popup
     if !root.ctx().memory(|m| m.focused().is_some()) {
         let popup_open = egui::Popup::is_any_open(root.ctx());
@@ -827,7 +1199,10 @@ pub fn draw(root: &mut Ui, st: &mut Studio) {
             }
         }
     }
-    egui::Panel::left("skin_panel").exact_size(PANEL_W).resizable(false).frame(egui::Frame::new().fill(BACKGROUND4).inner_margin(egui::Margin::ZERO)).show(root, |ui| {
+    let mut panel_open = st.cfg.panel_open;
+    let restore = th::slide_time(root.ctx(), 0.22);
+    egui::Panel::left("skin_panel").exact_size(PANEL_W).resizable(false).frame(egui::Frame::new().fill(BACKGROUND4).inner_margin(egui::Margin::ZERO)).show_collapsible(root, &mut panel_open, |ui| {
+        restore();
         let full = ui.max_rect();
         let side = Rect::from_min_max(full.min, Pos2::new(full.left() + SIDEBAR_W, full.bottom()));
         let body = Rect::from_min_max(Pos2::new(full.left() + SIDEBAR_W, full.top()), full.max);
@@ -839,14 +1214,7 @@ pub fn draw(root: &mut Ui, st: &mut Studio) {
         }
         ui.scope_builder(egui::UiBuilder::new().max_rect(side), |ui| {
             ui.add_space(10.0);
-            for (page, name, icon) in [
-                (SkinPage::Pictures, "Pictures", 1),
-                (SkinPage::Create, "Create", 0),
-                (SkinPage::Edits, "Edits", 5),
-                (SkinPage::Scan, "Scan", 7),
-                (SkinPage::Ini, "skin.ini", 3),
-                (SkinPage::Output, "Output", 9),
-            ] {
+            let mut item = |ui: &mut Ui, page: SkinPage, name: &str, icon: usize| {
                 let resp = th::sidebar_item(ui, name, icon, st.skin_ed.page == page);
                 let show_dot = (page == SkinPage::Ini && st.skin_ed.ini.dirty) || (page == SkinPage::Create && st.skin_ed.creator.dirty);
                 if show_dot {
@@ -855,7 +1223,18 @@ pub fn draw(root: &mut Ui, st: &mut Studio) {
                 if resp.clicked() {
                     st.skin_ed.page = page;
                 }
+            };
+            // the pages that work on the skin, in the order they are used
+            for (page, name, icon) in [(SkinPage::Pictures, "Pictures", 1), (SkinPage::Edits, "Edits", 5), (SkinPage::Scan, "Scan", 7), (SkinPage::Ini, "skin.ini", 3), (SkinPage::Output, "Output", 9)] {
+                item(ui, page, name, icon);
             }
+            // making a new element is something else: it has the bottom of the rail, under a line (just under the others when the
+            // window is short)
+            let y = (side.bottom() - 10.0 - 46.0).max(ui.cursor().top() + 17.0);
+            ui.painter().line_segment([Pos2::new(side.left() + 22.0, y - 9.0), Pos2::new(side.right() - 16.0, y - 9.0)], Stroke::new(1.0, Color32::from_white_alpha(22)));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_size(Pos2::new(side.left(), y), Vec2::new(side.width(), 46.0))), |ui| {
+                item(ui, SkinPage::Create, "Create", 0);
+            });
         });
         match st.skin_ed.page {
             SkinPage::Pictures => pictures_page(ui, st, body),
@@ -866,6 +1245,7 @@ pub fn draw(root: &mut Ui, st: &mut Studio) {
             SkinPage::Output => scrolled(ui, "skin-output", body, |ui| output_page(ui, st)),
         }
     });
+    restore();
     egui::CentralPanel::default().frame(egui::Frame::new().fill(BACKGROUND6)).show(root, |ui| {
         canvas(ui, st);
     });
@@ -899,12 +1279,14 @@ fn pictures_page(ui: &mut Ui, st: &mut Studio, body: Rect) {
     if st.skin_ed.files.is_empty() {
         scrolled(ui, "skin-pictures-empty", body, |ui| {
             th::section_header(ui, "Pictures");
-            if st.skin_ed.dir.is_none() {
-                th::note(ui, "Open a skin (a folder or an .osk) to see its pictures, or open a single picture. Edits are made on a copy in memory: nothing changes on disk until you save, and the first original of every picture you save over is kept in a .skin-studio-backup folder next to it.");
-            } else {
+            skin_dropdown(ui, st);
+            if st.skin_ed.dir.is_some() {
                 th::note(ui, "There are no pictures (.png) in this skin.");
+            } else if st.skins.is_empty() {
+                small_line(ui, "Open a skin or a picture from File.");
+            } else {
+                small_line(ui, "Pick one of your skins, or open one from File.");
             }
-            open_buttons(ui, st);
         });
         return;
     }
@@ -913,17 +1295,37 @@ fn pictures_page(ui: &mut Ui, st: &mut Studio, body: Rect) {
     th::search_box(ui, search_rect, &mut st.skin_ed.filter);
     let rest = Rect::from_min_max(Pos2::new(body.left(), body.top() + 56.0), body.max);
     let q = st.skin_ed.filter.trim().to_lowercase();
-    let rows: Vec<usize> = (0..st.skin_ed.files.len()).filter(|i| q.is_empty() || st.skin_ed.files[*i].name.to_lowercase().contains(&q)).collect();
+    let matching: Vec<usize> = (0..st.skin_ed.files.len()).filter(|i| q.is_empty() || st.skin_ed.files[*i].name.to_lowercase().contains(&q)).collect();
+    // rows of the list: a picture, or the header of a sub folder (its name and how many of its pictures match), which folds it
+    enum Row {
+        Pic(usize),
+        Folder(String, usize),
+    }
+    let folder_of = |i: usize| st.skin_ed.files[i].name.rsplit_once('/').map(|(f, _)| f.to_string());
+    let mut list: Vec<Row> = Vec::new();
+    let mut last: Option<String> = None;
+    for &i in &matching {
+        let f = folder_of(i);
+        if f.is_some() && f != last {
+            let n = matching.iter().filter(|&&j| folder_of(j) == f).count();
+            list.push(Row::Folder(f.clone().unwrap(), n));
+        }
+        // a search shows the pictures of folded folders too
+        if f.as_ref().is_none_or(|f| !q.is_empty() || !st.skin_ed.folded.contains(f)) {
+            list.push(Row::Pic(i));
+        }
+        last = f;
+    }
+    let rows = &matching;
     let mut open: Option<PathBuf> = None;
+    let mut toggle: Option<String> = None;
     ui.scope_builder(egui::UiBuilder::new().max_rect(rest), |ui| {
         ui.set_width(rest.width());
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let total = st.skin_ed.files.len();
         th::section_header(ui, &if q.is_empty() { format!("Pictures ({total})") } else { format!("Pictures ({} of {total})", rows.len()) });
-        if let Some(d) = &st.skin_ed.dir {
-            small_line(ui, &format!("{}{}", d.to_string_lossy(), if st.skin_ed.packed_from.is_some() { "  (unpacked from the .osk)" } else { "" }));
-        }
-        if let Some(dir) = st.current_skin_folder() {
+        skin_dropdown(ui, st);
+        if let Some(dir) = preview_skin_not_listed(st) {
             if st.skin_ed.dir.as_deref() != Some(dir.as_path()) && th::button_wide(ui, "Edit the skin picked for the preview", Kind::Dark, true).clicked() {
                 open_preview_skin(st, &dir);
             }
@@ -932,9 +1334,33 @@ fn pictures_page(ui: &mut Ui, st: &mut Studio, body: Rect) {
             th::note(ui, "No picture matches the search.");
         }
         let row_h = 40.0;
-        egui::ScrollArea::vertical().id_salt("skin-pictures").auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, range| {
+        egui::ScrollArea::vertical().id_salt("skin-pictures").auto_shrink([false, false]).show_rows(ui, row_h, list.len(), |ui, range| {
             for i in range {
-                let f = &st.skin_ed.files[rows[i]];
+                let fi = match &list[i] {
+                    Row::Pic(fi) => *fi,
+                    Row::Folder(name, n) => {
+                        let width = ui.available_width() - 22.0;
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(width + 22.0, row_h), Sense::click());
+                        let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let r = Rect::from_min_size(r.min + Vec2::new(12.0, 1.0), Vec2::new(width, row_h - 2.0));
+                        let folded = q.is_empty() && st.skin_ed.folded.contains(name);
+                        let hov = th::ease(ui, resp.id.with("h"), resp.hovered());
+                        if hov > 0.01 {
+                            ui.painter().rect_filled(r, CornerRadius::same(5), Color32::from_rgba_unmultiplied(DARK2.r(), DARK2.g(), DARK2.b(), (hov * 255.0) as u8));
+                        }
+                        // a chevron that points right when folded, down when open
+                        let c = Pos2::new(r.left() + 22.0, r.center().y);
+                        let pts = if folded { vec![c + Vec2::new(-2.5, -5.0), c + Vec2::new(2.5, 0.0), c + Vec2::new(-2.5, 5.0)] } else { vec![c + Vec2::new(-5.0, -2.5), c + Vec2::new(0.0, 2.5), c + Vec2::new(5.0, -2.5)] };
+                        ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8, CONTENT2)));
+                        ui.painter().text(Pos2::new(r.left() + 46.0, r.center().y), Align2::LEFT_CENTER, format!("{name}/"), FontId::new(14.0, th::semibold()), CONTENT1);
+                        ui.painter().text(r.right_center() - Vec2::new(10.0, 0.0), Align2::RIGHT_CENTER, format!("{n} pictures"), FontId::new(12.5, FontFamily::Proportional), LIGHT3);
+                        if resp.clicked() && q.is_empty() {
+                            toggle = Some(name.clone());
+                        }
+                        continue;
+                    }
+                };
+                let f = &st.skin_ed.files[fi];
                 let on = st.skin_ed.current.as_deref() == Some(f.path.as_path());
                 let is_dirty = (on && st.skin_ed.dirty) || st.skin_ed.stash.get(&f.path).is_some_and(|s| s.4);
                 let width = ui.available_width() - 22.0;
@@ -947,22 +1373,24 @@ fn pictures_page(ui: &mut Ui, st: &mut Studio, body: Rect) {
                 } else if hov > 0.01 {
                     ui.painter().rect_filled(r, CornerRadius::same(5), Color32::from_rgba_unmultiplied(DARK2.r(), DARK2.g(), DARK2.b(), (hov * 255.0) as u8));
                 }
-                let box_ = Rect::from_center_size(Pos2::new(r.left() + 22.0, r.center().y), Vec2::splat(30.0));
+                // a picture of a sub folder is indented under its header and goes by its own name
+                let (indent, short) = match f.name.rsplit_once('/') { Some((_, file)) => (16.0, file), None => (0.0, f.name.as_str()) };
+                let box_ = Rect::from_center_size(Pos2::new(r.left() + 22.0 + indent, r.center().y), Vec2::splat(30.0));
                 ui.painter().rect_filled(box_, CornerRadius::same(3), Color32::from_gray(0x2a));
                 if let Some((t, sz)) = st.skin_ed.thumbs.get(&f.path) {
                     let fit = (30.0 / sz[0].max(1) as f32).min(30.0 / sz[1].max(1) as f32);
                     let size = Vec2::new(sz[0] as f32 * fit, sz[1] as f32 * fit).min(Vec2::splat(30.0));
                     ui.painter().image(t.id(), Rect::from_center_size(box_.center(), size), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                 }
-                let name_x = r.left() + 46.0;
+                let name_x = r.left() + 46.0 + indent;
                 let size_text = f.size.map(|(w, h)| format!("{w} × {h}"));
                 let size_font = FontId::new(12.5, FontFamily::Proportional);
                 let size_w = size_text.as_ref().map(|s| ui.painter().layout_no_wrap(s.clone(), size_font.clone(), LIGHT3).size().x + 14.0).unwrap_or(0.0);
                 let dot_w = if is_dirty { 14.0 } else { 0.0 };
                 let name_font = FontId::new(14.0, FontFamily::Proportional);
                 let name_budget = (r.right() - name_x - size_w - dot_w - 8.0).max(24.0);
-                let name = th::fit_text(ui.painter(), &f.name, &name_font, name_budget);
-                let cut = name != f.name;
+                let name = th::fit_text(ui.painter(), short, &name_font, name_budget);
+                let cut = name != short;
                 ui.painter().text(Pos2::new(name_x, r.center().y), Align2::LEFT_CENTER, name, name_font, if on { CONTENT1 } else { CONTENT2 });
                 if is_dirty {
                     ui.painter().circle_filled(Pos2::new(r.right() - size_w - 6.0, r.center().y), 3.0, Color32::from_rgb(0xff, 0xad, 0x4d));
@@ -979,12 +1407,43 @@ fn pictures_page(ui: &mut Ui, st: &mut Studio, body: Rect) {
             }
         });
     });
+    if let Some(name) = toggle {
+        if !st.skin_ed.folded.remove(&name) {
+            st.skin_ed.folded.insert(name);
+        }
+    }
     if let Some(p) = open {
         let (tx, ctx) = (st.tx.clone(), st.ctx.clone());
         match st.skin_ed.open_picture(&p, Some((&tx, &ctx))) {
             Ok(()) => st.skin_ed.page = SkinPage::Edits,
             Err(e) => st.status = e,
         }
+    }
+}
+
+/// The skins osu!lazer and osu!stable have (the same list as the skin of the gameplay preview), to open one without a file dialog;
+/// each says where it is from. The last entry closes the skin that is open.
+fn skin_dropdown(ui: &mut Ui, st: &mut Studio) {
+    if st.skins.is_empty() && st.skin_ed.dir.is_none() {
+        return;
+    }
+    let names: Vec<String> = st.skins.iter().map(|(l, _)| l.strip_suffix(" (osu!lazer)").unwrap_or(l).to_string()).collect();
+    let tags: Vec<&str> = st.skins.iter().map(|(_, p)| crate::paths::skin_source(p)).collect();
+    let open_now = |p: &str| {
+        let p = Path::new(p);
+        st.skin_ed.dir.as_deref() == Some(p) || st.skin_ed.packed_from.as_deref() == Some(p)
+    };
+    let (cur, cur_tag) = match st.skins.iter().position(|(_, p)| open_now(p)) {
+        Some(i) => (names[i].clone(), tags[i]),
+        None if st.skin_ed.dir.is_some() => (st.skin_ed.packed_from.as_deref().or(st.skin_ed.dir.as_deref()).and_then(|d| d.file_stem()).map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), "imported"),
+        None => ("Choose a skin...".into(), ""),
+    };
+    let close = st.skin_ed.dir.is_some().then_some("Close this skin");
+    // (done when the page has been drawn: the list under it is of the skin open now)
+    match th::dropdown_row_tagged(ui, "skin-ed-skin", "Skin", &cur, cur_tag, &names, &tags, close) {
+        Some(th::Picked::Clear) => st.skin_ed.close_requested = true,
+        Some(th::Picked::Item(i)) => st.skin_ed.open_requested = Some(PathBuf::from(&st.skins[i].1)),
+        None => {}
     }
 }
 
@@ -999,22 +1458,41 @@ fn open_preview_skin(st: &mut Studio, dir: &Path) {
     }
 }
 
-/// The buttons that open a skin or a picture (the empty state of the pictures page).
-fn open_buttons(ui: &mut Ui, st: &mut Studio) {
-    if th::button_wide(ui, "Open a skin (.osk)...", Kind::Purple, true).clicked() {
-        st.pick(PickKind::SkinEditSkin);
+/// The skin of the gameplay preview when it is not one of the dropdown's (opened from a file): it gets a button of its own.
+fn preview_skin_not_listed(st: &Studio) -> Option<PathBuf> {
+    let dir = st.current_skin_folder()?;
+    (!st.skins.iter().any(|(_, p)| Path::new(p) == dir.as_path())).then_some(dir)
+}
+
+/// The middle of the editor while no picture is open: what to do next, with the buttons for it.
+fn empty_canvas(ui: &mut Ui, st: &mut Studio, area: Rect) {
+    ui.painter().rect_filled(area, 0.0, BACKGROUND6);
+    let col_w = 300.0f32.min(area.width() - 32.0);
+    let has_skin = st.skin_ed.dir.is_some();
+    let n = if has_skin { 0.0 } else { 3.0 };
+    let col_h = 64.0 + n * (40.0 + th::ROW_GAP);
+    let col = Rect::from_center_size(area.center(), Vec2::new(col_w + 24.0, col_h));
+    let title = if has_skin { "Pick a picture from the list on the left" } else { "No skin open" };
+    ui.painter().text(Pos2::new(col.center().x, col.top() + 12.0), Align2::CENTER_CENTER, title, FontId::new(20.0, th::semibold()), CONTENT1);
+    let sub = if has_skin { "Its edits go in the Edits page, and save over it with Ctrl+S." } else { "Pick one of your skins on the left, or open one:" };
+    let f = FontId::new(14.0, th::light());
+    let sub = th::fit_text(ui.painter(), sub, &f, area.width() - 32.0);
+    ui.painter().text(Pos2::new(col.center().x, col.top() + 40.0), Align2::CENTER_CENTER, sub, f, LIGHT3);
+    if has_skin {
+        return;
     }
-    if th::button_wide(ui, "Open a skin folder...", Kind::Dark, true).clicked() {
-        st.pick(PickKind::SkinEditSkinFolder);
-    }
-    if let Some(dir) = st.current_skin_folder() {
-        if th::button_wide(ui, "Edit the skin picked for the preview", Kind::Dark, st.skin_ed.dir.as_deref() != Some(dir.as_path())).clicked() {
-            open_preview_skin(st, &dir);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(col.left(), col.top() + 64.0), col.max)), |ui| {
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        if th::button_wide(ui, "Open a skin (.osk)...", Kind::Purple, true).clicked() {
+            st.pick(PickKind::SkinEditSkin);
         }
-    }
-    if th::button_wide(ui, "Open a picture...", Kind::Dark, true).clicked() {
-        st.pick(PickKind::SkinEditPicture);
-    }
+        if th::button_wide(ui, "Open a skin folder...", Kind::Dark, true).clicked() {
+            st.pick(PickKind::SkinEditSkinFolder);
+        }
+        if th::button_wide(ui, "Open a picture...", Kind::Dark, true).clicked() {
+            st.pick(PickKind::SkinEditPicture);
+        }
+    });
 }
 
 // ==================================================================================================================== the edits
@@ -1084,8 +1562,9 @@ fn slider(ui: &mut Ui, id: &str, label: &str, v: &mut f32, min: f32, max: f32, s
     slider_def(ui, id, label, v, min, max, None, show)
 }
 
-/// The edits that can be added, with what a new one starts as (for the menu, and for the layout audit).
-pub fn add_menu_items(cw: usize, ch: usize) -> Vec<(&'static str, Op)> {
+/// The edits that can be added, with what a new one starts as (for the menu, and for the layout audit). `centered`: the picture is an
+/// element osu! draws by its middle (a trim then takes evenly from opposite sides).
+pub fn add_menu_items(cw: usize, ch: usize, centered: bool) -> Vec<(&'static str, Op)> {
     vec![
             ("Resize", Op::Resize { w: cw, h: ch, mode: Resample::Smooth }),
             ("Crop", Op::Crop { x: 0, y: 0, w: cw, h: ch }),
@@ -1093,7 +1572,7 @@ pub fn add_menu_items(cw: usize, ch: usize) -> Vec<(&'static str, Op)> {
             ("Flip up-down", Op::Flip { horizontal: false }),
             ("Rotate right", Op::Rotate { quarter_turns: 1 }),
             ("Rotate left", Op::Rotate { quarter_turns: 3 }),
-            ("Trim border", Op::Trim { threshold: 0.0 }),
+            ("Trim border", Op::Trim { threshold: 0.0, keep_center: centered }),
             ("Expand border", Op::Expand { amount: 16, fill: Fill::Clear }),
             ("Color", Op::Adjust { brightness: 0.0, contrast: 0.0, saturation: 0.0, hue: 0.0 }),
             ("Tint", Op::Tint { rgb: [1.0, 0.4, 0.6], strength: 0.5 }),
@@ -1101,7 +1580,8 @@ pub fn add_menu_items(cw: usize, ch: usize) -> Vec<(&'static str, Op)> {
             ("Invert", Op::Invert),
             ("Blur", Op::Blur { sigma: 1.5 }),
             ("Sharpen", Op::Sharpen { amount: 0.8, sigma: 1.2 }),
-            ("Deband", Op::Deband { radius: 64.0, threshold: 6.0, iterations: 4, grain: 0.5, kind: Grain::Gaussian, mono: true, room: true, luma: LumaScale { scaling: 4.0, by_average: false }, limit: 0.0, elast: 3.0, narrowing: false, prefilter: 0.0, protect: Mask { invert: true, ..Mask::off() }, adv: edit::Advanced::default(), target: Target::Both }),
+            // no grain (the dither when saving already hides the steps) and no room for the fade unless osu! draws it by its middle
+            ("Deband", Op::Deband { radius: 64.0, threshold: 3.0, iterations: 4, grain: 0.0, grain_size: 1.0, kind: Grain::None, mono: true, room: centered, luma: LumaScale::off(), limit: 0.0, elast: 3.0, protect: Mask { invert: true, ..Mask::off() }, adv: edit::Advanced::default(), target: Target::Both }),
             ("Dehalo", Op::Dehalo(Dehalo::default())),
             ("Denoise", Op::Denoise(Denoise::default())),
             ("Anti-alias", Op::AntiAlias(AntiAlias::default())),
@@ -1144,7 +1624,8 @@ fn edits_page(ui: &mut Ui, st: &mut Studio) {
     }
     if st.skin_ed.add_open {
         let (cw, ch) = st.skin_ed.out_dims();
-        let items = add_menu_items(cw, ch);
+        let centered = st.skin_ed.current.as_ref().and_then(|p| p.file_stem()).is_some_and(|s| engine::elements::is_centered(&s.to_string_lossy()));
+        let items = add_menu_items(cw, ch, centered);
         let labels: Vec<&str> = items.iter().map(|(l, _)| *l).collect();
         if let Some(i) = th::button_grid(ui, &labels, 2, Kind::Dark) {
             // the new edit is open and the others fold away, so that its settings are in view
@@ -1230,8 +1711,9 @@ fn edits_page(ui: &mut Ui, st: &mut Studio) {
             }
         }
         if !folded {
+            let hd = st.skin_ed.current.as_ref().and_then(|p| p.file_stem()).is_some_and(|s| s.to_string_lossy().to_lowercase().ends_with("@2x"));
             let SkinEditor { ops, bufs, keep_aspect, .. } = &mut st.skin_ed;
-            changed |= op_controls(ui, bufs, &mut ops[i], i, (iw, ih), keep_aspect);
+            changed |= op_controls(ui, bufs, &mut ops[i], i, (iw, ih), keep_aspect, hd);
         }
         ui.add_space(6.0);
     }
@@ -1282,7 +1764,10 @@ fn edits_page(ui: &mut Ui, st: &mut Studio) {
     th::switch_row(ui, "sk-keep", "Carry edits to next picture", &mut st.skin_ed.keep_edits);
     // Saved reusable filter presets
     st.skin_ed.ensure_presets();
-    th::subsection_header(ui, "Filter presets");
+    // (only once there is a preset to use or edits to keep as one)
+    if !st.skin_ed.presets.is_empty() || !st.skin_ed.ops.is_empty() {
+        th::subsection_header(ui, "Filter presets");
+    }
     if !st.skin_ed.presets.is_empty() {
         let names: Vec<String> = st.skin_ed.presets.iter().map(|(n, _)| n.clone()).collect();
         if let Some(k) = th::dropdown_row(ui, "sk-preset-load", "Apply saved preset", "Choose a preset...", &names) {
@@ -1299,76 +1784,51 @@ fn edits_page(ui: &mut Ui, st: &mut Studio) {
             st.status = format!("Deleted preset \"{removed}\"");
         }
     }
-    th::text_row(ui, "sk-preset-name", "Preset name", &mut st.skin_ed.preset_name);
-    if th::button_wide(ui, "Save current edits as preset", Kind::Dark, !st.skin_ed.ops.is_empty() && !st.skin_ed.preset_name.trim().is_empty()).clicked() {
-        let name = st.skin_ed.preset_name.trim().to_string();
-        let active_ops: Vec<Op> = st.skin_ed.ops.iter().enumerate().filter(|(i, _)| !st.skin_ed.disabled.contains(i)).map(|(_, o)| o.clone()).collect();
-        if !active_ops.is_empty() {
-            if let Some(slot) = st.skin_ed.presets.iter_mut().find(|(n, _)| n == &name) {
-                slot.1 = active_ops;
-            } else {
-                st.skin_ed.presets.push((name.clone(), active_ops));
+    if !st.skin_ed.ops.is_empty() {
+        th::text_row(ui, "sk-preset-name", "Preset name", &mut st.skin_ed.preset_name);
+        if th::button_wide(ui, "Save current edits as preset", Kind::Dark, !st.skin_ed.ops.is_empty() && !st.skin_ed.preset_name.trim().is_empty()).clicked() {
+            let name = st.skin_ed.preset_name.trim().to_string();
+            let active_ops: Vec<Op> = st.skin_ed.ops.iter().enumerate().filter(|(i, _)| !st.skin_ed.disabled.contains(i)).map(|(_, o)| o.clone()).collect();
+            if !active_ops.is_empty() {
+                if let Some(slot) = st.skin_ed.presets.iter_mut().find(|(n, _)| n == &name) {
+                    slot.1 = active_ops;
+                } else {
+                    st.skin_ed.presets.push((name.clone(), active_ops));
+                }
+                st.skin_ed.save_presets();
+                st.skin_ed.preset_name.clear();
+                st.status = format!("Saved preset \"{name}\"");
             }
-            st.skin_ed.save_presets();
-            st.skin_ed.preset_name.clear();
-            st.status = format!("Saved preset \"{name}\"");
         }
     }
-    // Batch-apply active edits to currently filtered pictures in the skin
+    // the edits on many pictures at once: the frames of this animation, or every (filtered) picture
     let active_ops: Vec<Op> = st.skin_ed.ops.iter().enumerate().filter(|(i, _)| !st.skin_ed.disabled.contains(i)).map(|(_, o)| o.clone()).collect();
-    if !active_ops.is_empty() && st.skin_ed.dir.is_some() {
+    let skin_dir = st.skin_ed.dir.clone();
+    if let (Some(dir), Some(cur)) = (skin_dir, st.skin_ed.current.clone()) {
+        let frames = st.skin_ed.frames_of(&cur);
         let q = st.skin_ed.filter.trim().to_lowercase();
         let targets: Vec<PathBuf> = st.skin_ed.files.iter().filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q)).map(|f| f.path.clone()).collect();
-        if targets.len() > 1 {
+        let (many_frames, many) = (frames.len() > 1, targets.len() > 1);
+        if !active_ops.is_empty() && (many_frames || many) || st.skin_ed.last_batch {
             th::subsection_header(ui, "Batch apply");
-            let lbl = if q.is_empty() {
-                format!("Apply active edits to all {} pictures", targets.len())
-            } else {
-                format!("Apply active edits to {} filtered pictures", targets.len())
-            };
-            if th::button_wide(ui, &lbl, Kind::Purple, true).clicked() {
-                let output = st.skin_ed.output;
-                let (tx, ctx) = (st.tx.clone(), st.ctx.clone());
-                st.status = format!("Applying edits to {} pictures...", targets.len());
-                std::thread::spawn(move || {
-                    let mut done = 0usize;
-                    let mut skipped = 0usize;
-                    let mut failed = 0usize;
-                    let mut modified = Vec::new();
-                    for p in targets {
-                        let Ok(img) = edit::load_png(&p) else { failed += 1; continue };
-                        if img.w <= 1 && img.h <= 1 {
-                            skipped += 1;
-                            continue;
-                        }
-                        if let (Some(dir), Some(name)) = (p.parent(), p.file_name()) {
-                            let backup = dir.join(".skin-studio-backup");
-                            let kept = backup.join(name);
-                            if !kept.exists() {
-                                let _ = std::fs::create_dir_all(&backup);
-                                let _ = std::fs::copy(&p, &kept);
-                            }
-                        }
-                        let mut cur = img;
-                        for op in &active_ops {
-                            cur = edit::apply(&cur, op);
-                        }
-                        if edit::save_png_with(&p, &cur, output).is_ok() {
-                            done += 1;
-                            modified.push(p);
-                        } else {
-                            failed += 1;
-                        }
-                    }
-                    let msg = if failed > 0 {
-                        format!("Batch applied to {done} pictures ({skipped} skipped, {failed} failed)")
-                    } else {
-                        format!("Batch applied to {done} pictures ({skipped} skipped)")
-                    };
-                    let _ = tx.send(Msg::SkinReloadFiles { msg, modified, resolved_downscale: None });
-                    ctx.request_repaint();
-                });
+        }
+        if !active_ops.is_empty() && many_frames {
+            let base = engine::elements::split_name(&cur.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()).0;
+            if th::button_wide(ui, &format!("Apply to all {} frames of {base}", frames.len()), Kind::Purple, true).on_hover_text("The same edits on every frame of this animation (at this resolution)").clicked() {
+                run_batch(st, frames, active_ops.clone());
             }
+        }
+        if !active_ops.is_empty() && many {
+            let lbl = if q.is_empty() { format!("Apply to all {} pictures", targets.len()) } else { format!("Apply to {} filtered pictures", targets.len()) };
+            if th::button_wide(ui, &lbl, Kind::Dark, true).clicked() {
+                run_batch(st, targets, active_ops.clone());
+            }
+        }
+        if !active_ops.is_empty() && (many_frames || many) {
+            th::note(ui, "Sizes in pixels follow each picture: an @2x gets twice the blur radius of a 1x, a resize keeps its proportions, and a crop is only done on pictures of this size.");
+        }
+        if st.skin_ed.last_batch && th::button_wide(ui, "Undo the last batch", Kind::Dark, true).on_hover_text("Put back every file the last batch changed or made").clicked() {
+            undo_batch(st, &dir);
         }
     }
     if vis_changed {
@@ -1385,6 +1845,148 @@ fn edits_page(ui: &mut Ui, st: &mut Studio) {
     }
 }
 
+/// The pictures of the skin that are frames of the same animation as `path`, at its resolution (`path` among them), by frame.
+impl SkinEditor {
+    pub fn frames_of(&self, path: &Path) -> Vec<PathBuf> {
+        let part = |p: &Path| engine::elements::split_name(&p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
+        let (base, frame, hd) = part(path);
+        if frame.is_none() {
+            return vec![];
+        }
+        let mut found: Vec<(u32, PathBuf)> = self
+            .files
+            .iter()
+            .filter(|f| f.path.parent() == path.parent())
+            .filter_map(|f| {
+                let (b, fr, h) = part(&f.path);
+                (b == base && h == hd).then_some((fr?, f.path.clone()))
+            })
+            .collect();
+        found.sort();
+        found.into_iter().map(|(_, p)| p).collect()
+    }
+}
+
+/// Does `ops` (set up on the picture that is open) on every one of `targets`, on a worker. Each picture gets the edits as they fit
+/// it (`Op::for_picture`: sizes in pixels follow its resolution, a resize its size, a crop only a picture of the same size). With
+/// `Config::save_1x`, an @2x brings its 1x along and a 1x whose @2x is in the batch is made from that one. Every file it changes or
+/// makes is kept in `.skin-studio-backup/last-batch` first, for "Undo the last batch".
+fn run_batch(st: &mut Studio, targets: Vec<PathBuf>, ops: Vec<Op>) {
+    let (Some(dir), Some(reference), Some(src)) = (st.skin_ed.dir.clone(), st.skin_ed.current.clone(), st.skin_ed.source.clone()) else { return };
+    let (output, save_1x) = (st.skin_ed.output, st.cfg.save_1x);
+    let (tx, ctx) = (st.tx.clone(), st.ctx.clone());
+    st.status = format!("Applying edits to {} pictures...", targets.len());
+    std::thread::spawn(move || {
+        // the size of the open picture before each edit
+        let mut ref_dims = Vec::with_capacity(ops.len());
+        let mut im = (*src).clone();
+        for op in &ops {
+            ref_dims.push((im.w, im.h));
+            im = edit::apply(&im, op);
+        }
+        let undo = dir.join(".skin-studio-backup").join("last-batch");
+        let _ = std::fs::remove_dir_all(&undo);
+        let made_list = undo.join(".made");
+        let mut made: Vec<String> = Vec::new();
+        let keep = |p: &Path, made: &mut Vec<String>| {
+            let Ok(rel) = p.strip_prefix(&dir) else { return };
+            let rel_s = rel.to_string_lossy().replace('\\', "/");
+            if p.is_file() {
+                let to = undo.join(rel);
+                if let Some(par) = to.parent() {
+                    let _ = std::fs::create_dir_all(par);
+                }
+                let _ = std::fs::copy(p, &to);
+            } else if !made.contains(&rel_s) {
+                made.push(rel_s);
+            }
+        };
+        let in_batch: std::collections::HashSet<PathBuf> = targets.iter().cloned().collect();
+        let (mut done, mut skipped, mut failed, mut cropless) = (0usize, 0usize, 0usize, 0usize);
+        let mut modified = Vec::new();
+        for p in &targets {
+            // its @2x is in the batch too and writes it
+            if save_1x && in_batch.contains(&p.with_file_name(format!("{}@2x.png", p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default()))) {
+                continue;
+            }
+            let Ok(img) = edit::load_png(p) else { failed += 1; continue };
+            if img.w <= 1 && img.h <= 1 {
+                skipped += 1;
+                continue;
+            }
+            let k = resolution_ratio(&reference, p);
+            let mut cur = img;
+            for (op, from) in ops.iter().zip(&ref_dims) {
+                match op.for_picture(*from, (cur.w, cur.h), k) {
+                    Some(o) => cur = edit::apply(&cur, &o),
+                    None => cropless += 1,
+                }
+            }
+            keep(p, &mut made);
+            let _ = back_up_once(p);
+            if edit::save_png_with(p, &cur, output).is_err() {
+                failed += 1;
+                continue;
+            }
+            done += 1;
+            modified.push(p.clone());
+            if save_1x {
+                if let Some(one) = one_x_of(p) {
+                    keep(&one, &mut made);
+                    if write_1x(p, &cur, output).is_ok() {
+                        modified.push(one);
+                    }
+                }
+            }
+        }
+        if !made.is_empty() {
+            let _ = std::fs::create_dir_all(&undo);
+            let _ = std::fs::write(&made_list, made.join("\n"));
+        }
+        let mut msg = format!("Batch applied to {done} pictures");
+        if skipped + failed > 0 {
+            msg += &format!(" ({skipped} skipped, {failed} failed)");
+        }
+        if cropless > 0 {
+            msg += &format!("; the crop was left out on {cropless} pictures of another size");
+        }
+        let _ = tx.send(Msg::SkinReloadFiles { msg, modified, resolved_downscale: None });
+        ctx.request_repaint();
+    });
+}
+
+/// Puts back what the last batch changed (from `.skin-studio-backup/last-batch`) and removes the files it made.
+fn undo_batch(st: &mut Studio, dir: &Path) {
+    let undo = dir.join(".skin-studio-backup").join("last-batch");
+    let mut modified = Vec::new();
+    let mut stack = vec![undo.clone()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if e.file_name() != ".made" {
+                if let Ok(rel) = p.strip_prefix(&undo) {
+                    let to = dir.join(rel);
+                    if std::fs::copy(&p, &to).is_ok() {
+                        modified.push(to);
+                    }
+                }
+            }
+        }
+    }
+    for rel in std::fs::read_to_string(undo.join(".made")).unwrap_or_default().lines().filter(|l| !l.is_empty()) {
+        let p = dir.join(rel);
+        if std::fs::remove_file(&p).is_ok() {
+            modified.push(p);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&undo);
+    let (tx, ctx) = (st.tx.clone(), st.ctx.clone());
+    st.skin_ed.after_disk_mutation(&modified, None, &tx, &ctx);
+    st.status = format!("Put back {} files from before the last batch", modified.len());
+}
+
 /// Skin-wide artifact scanner: finds poor 1x downscales (compared to @2x), banding, bright/dark haloing, aliasing, and noise.
 fn scan_page(ui: &mut Ui, st: &mut Studio) {
     th::section_header(ui, "Scan");
@@ -1397,20 +1999,33 @@ fn scan_page(ui: &mut Ui, st: &mut Studio) {
         st.skin_ed.scan_running = true;
         st.status = "Scanning skin assets...".into();
         let (tx, ctx) = (st.tx.clone(), st.ctx.clone());
+        let filling = st.skin_ed.filling();
         std::thread::spawn(move || {
+            // (a skin still being filled is finished first)
+            if let Some(f) = filling {
+                let _ = f.finish();
+            }
             let report = engine::scan::scan_skin(&dir);
             let _ = tx.send(Msg::SkinScanDone(report));
             ctx.request_repaint();
         });
     }
-    th::note(ui, "Checks every PNG for 1x vs @2x downscale ringing, gradient banding, bright/dark edge haloing, diagonal aliasing, and flat-region noise. 1×1 blank files are skipped.");
+    th::note(ui, "Checks every PNG for 1x vs @2x downscale ringing, gradient banding, bright/dark edge haloing, diagonal aliasing, and flat-region noise, and the skin as a whole: skin.ini, 1x and @2x pairs, file sizes and animation frames. 1×1 blank files are skipped.");
+    missing_elements(ui, st);
     let Some(report) = st.skin_ed.scan_report.clone() else { return };
     let clean = report.total_files.saturating_sub(report.flagged.len() + report.skipped_blank);
-    small_line(ui, &format!("Scanned {} files · {} flagged · {} clean ({} blank skipped)", report.total_files, report.flagged.len(), clean, report.skipped_blank));
+    small_line(ui, &format!("{} files · {} flagged · {} clean · {} blank", report.total_files, report.flagged.len(), clean, report.skipped_blank));
+    if !report.notes.is_empty() {
+        th::subsection_header(ui, &format!("The skin as a whole ({})", report.notes.len()));
+        for n in &report.notes {
+            note_row(ui, n.file.as_deref().unwrap_or("Skin"), &n.text, n.severity);
+        }
+    }
     if report.flagged.is_empty() {
-        th::note(ui, "No issues spotted across this skin.");
+        th::note(ui, "No picture has an issue.");
         return;
     }
+    th::subsection_header(ui, &format!("Pictures ({})", report.flagged.len()));
     let mut inspect: Option<(PathBuf, Vec<Op>)> = None;
     let mut regen: Option<(PathBuf, PathBuf)> = None;
     for (idx, item) in report.flagged.iter().enumerate() {
@@ -1514,14 +2129,108 @@ fn scan_page(ui: &mut Ui, st: &mut Studio) {
     }
 }
 
+/// A line of a list of findings: a dot by how bad it is, what it is about, and the text (wrapped).
+fn note_row(ui: &mut Ui, title: &str, text: &str, severity: f32) {
+    let width = ui.available_width() - 22.0;
+    let tf = FontId::new(14.0, th::semibold());
+    let bf = FontId::new(13.0, FontFamily::Proportional);
+    let galley = ui.painter().layout(text.to_string(), bf, CONTENT2, (width - 34.0).max(60.0));
+    let h = 26.0 + galley.size().y + 10.0;
+    let (r, _) = ui.allocate_exact_size(Vec2::new(width + 22.0, h + 4.0), Sense::hover());
+    let r = Rect::from_min_size(r.min + Vec2::new(12.0, 2.0), Vec2::new(width, h));
+    ui.painter().rect_filled(r, CornerRadius::same(6), CONTROL);
+    let dot = if severity >= 0.75 { PINK3 } else if severity >= 0.35 { Color32::from_rgb(0xff, 0xad, 0x4d) } else { LIGHT3 };
+    ui.painter().circle_filled(Pos2::new(r.left() + 14.0, r.top() + 16.0), 4.0, dot);
+    let shown = th::fit_text(ui.painter(), title, &tf, (width - 34.0).max(40.0));
+    ui.painter().text(Pos2::new(r.left() + 26.0, r.top() + 8.0), Align2::LEFT_TOP, shown, tf, CONTENT1);
+    ui.painter().galley(Pos2::new(r.left() + 26.0, r.top() + 28.0), galley, CONTENT2);
+}
+
+/// The standard elements the skin has no picture of, by group (a group opens on a click), each with what the game does without it and,
+/// where the element creator has a template for it, a way to make it.
+fn missing_elements(ui: &mut Ui, st: &mut Studio) {
+    let stems: Vec<String> = st.skin_ed.files.iter().map(|f| f.name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&f.name).to_string()).collect();
+    let gone = engine::elements::missing(stems.iter().map(String::as_str));
+    th::subsection_header(ui, &format!("Missing elements ({})", gone.len()));
+    if gone.is_empty() {
+        th::note(ui, "The skin has a picture of every standard element.");
+        return;
+    }
+    let mut create: Option<&'static engine::elements::Element> = None;
+    let mut groups: Vec<&str> = gone.iter().map(|e| e.group).collect();
+    groups.dedup();
+    for g in groups {
+        let in_group: Vec<&&'static engine::elements::Element> = gone.iter().filter(|e| e.group == g).collect();
+        let key = format!("missing-open:{g}");
+        let open = st.skin_ed.folded.contains(&key);
+        // a title line like an edit card's: the fold arrow, then the group
+        let width = ui.available_width() - 22.0;
+        let (r, _) = ui.allocate_exact_size(Vec2::new(width + 22.0, 36.0), Sense::hover());
+        let r = Rect::from_min_size(r.min + Vec2::new(12.0, 3.0), Vec2::new(width, 30.0));
+        let head = ui.interact(r, ui.scope_id().with(("missing", g)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let hh = th::ease(ui, head.id.with("h"), head.hovered());
+        ui.painter().rect_filled(r, CornerRadius::same(6), th::lerp_c(BACKGROUND5, th::lighten(BACKGROUND5, 0.04), hh));
+        let c = r.left_center() + Vec2::new(16.0, 0.0);
+        let arrow = if !open { vec![c + Vec2::new(-2.5, -4.5), c + Vec2::new(3.0, 0.0), c + Vec2::new(-2.5, 4.5)] } else { vec![c + Vec2::new(-4.5, -2.5), c + Vec2::new(0.0, 3.0), c + Vec2::new(4.5, -2.5)] };
+        ui.painter().add(egui::Shape::convex_polygon(arrow, LIGHT1, Stroke::NONE));
+        ui.painter().text(r.left_center() + Vec2::new(32.0, 0.0), Align2::LEFT_CENTER, format!("{g} ({})", in_group.len()), FontId::new(15.0, th::semibold()), CONTENT1);
+        if head.clicked() {
+            if open {
+                st.skin_ed.folded.remove(&key);
+            } else {
+                st.skin_ed.folded.insert(key);
+            }
+        }
+        if !open {
+            continue;
+        }
+        for e in in_group {
+            let width = ui.available_width() - 22.0;
+            let (r, _) = ui.allocate_exact_size(Vec2::new(width + 22.0, 52.0), Sense::hover());
+            let r = Rect::from_min_size(r.min + Vec2::new(12.0, 2.0), Vec2::new(width, 48.0));
+            ui.painter().rect_filled(r, CornerRadius::same(6), CONTROL);
+            let room = if e.template.is_some() { width - 96.0 } else { width - 20.0 };
+            let tf = FontId::new(14.0, th::semibold());
+            let title = th::fit_text(ui.painter(), &format!("{}  ·  {}", e.label, e.name), &tf, room.max(40.0));
+            ui.painter().text(Pos2::new(r.left() + 12.0, r.top() + 7.0), Align2::LEFT_TOP, title, tf, CONTENT1);
+            let bf = FontId::new(12.5, th::light());
+            let what = th::fit_text(ui.painter(), e.missing, &bf, room.max(40.0));
+            ui.painter().text(Pos2::new(r.left() + 12.0, r.top() + 27.0), Align2::LEFT_TOP, what, bf, LIGHT3);
+            if e.template.is_some() {
+                let br = Rect::from_min_size(Pos2::new(r.right() - 82.0, r.center().y - 13.0), Vec2::new(72.0, 26.0));
+                if th::pill(ui, br, &format!("mk-{}", e.name), "Create", false, true, "Start this element in the element creator") {
+                    create = Some(e);
+                }
+            }
+        }
+    }
+    if let Some(e) = create {
+        let dir = st.skin_ed.dir.clone();
+        let cr = &mut st.skin_ed.creator;
+        if let Some(kind) = e.template {
+            cr.select_kind(kind, dir.as_deref());
+            // the element's own file name (the template is shared: a 300 (katu) is made from the 300)
+            cr.doc.name = match e.frames {
+                engine::elements::Frames::Plain => format!("{}0", e.name),
+                _ => e.name.to_string(),
+            };
+        }
+        st.skin_ed.page = SkinPage::Create;
+    }
+}
+
 fn create_page(ui: &mut Ui, st: &mut Studio) {
+    use crate::element_creator::CreatorAction as A;
     let dir = st.skin_ed.dir.clone();
     match crate::element_creator::draw_panel(ui, &mut st.skin_ed.creator, dir.as_deref()) {
-        crate::element_creator::CreatorAction::None => {}
-        crate::element_creator::CreatorAction::SaveToSkin => do_save_creator(st),
-        crate::element_creator::CreatorAction::SendToEdits => {
+        A::None => {}
+        A::SaveToSkin => do_save_creator(st),
+        A::PreviewInGame => preview_element(st),
+        A::PickImage(i) => st.pick(PickKind::CreatorImage(i)),
+        A::PickFont(i) => st.pick(PickKind::CreatorFont(i)),
+        A::SendToEdits => {
             let img = st.skin_ed.creator.ensure_rendered();
-            let stem = st.skin_ed.creator.doc.name.trim();
+            let stem = st.skin_ed.creator.doc.name.trim().to_string();
             let stem = if stem.is_empty() { st.skin_ed.creator.doc.kind.file_stem() } else { stem };
             let target = st.skin_ed.dir.as_ref().map(|d| d.join(format!("{stem}@2x.png"))).unwrap_or_else(|| PathBuf::from(format!("{stem}@2x.png")));
             st.skin_ed.current = Some(target);
@@ -1541,6 +2250,71 @@ fn create_page(ui: &mut Ui, st: &mut Studio) {
     }
 }
 
+/// Copies the files of a skin folder into `to` (and its sub folders, one level, as a skin has them), only those that are new or
+/// changed since the last copy; hidden folders (the backups) stay out. A copy of another skin is thrown away first.
+fn mirror_skin(from: &Path, to: &Path) -> Result<(), String> {
+    let stamp = to.join(".copied-from");
+    if std::fs::read_to_string(&stamp).ok().as_deref() != Some(&from.to_string_lossy()) {
+        let _ = std::fs::remove_dir_all(to);
+    }
+    std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
+    let copy_dir = |src: &Path, dst: &Path| -> Result<(), String> {
+        std::fs::create_dir_all(dst).map_err(|e| e.to_string())?;
+        for e in std::fs::read_dir(src).map_err(|e| e.to_string())?.flatten() {
+            let (p, name) = (e.path(), e.file_name());
+            if name.to_string_lossy().starts_with('.') || !p.is_file() {
+                continue;
+            }
+            let d = dst.join(&name);
+            let meta = |q: &Path| std::fs::metadata(q).ok().map(|m| (m.len(), m.modified().ok()));
+            if meta(&p) != meta(&d) {
+                std::fs::copy(&p, &d).map_err(|e| e.to_string())?;
+                if let (Ok(m), Ok(f)) = (std::fs::metadata(&p).and_then(|m| m.modified()), std::fs::File::options().write(true).open(&d)) {
+                    let _ = f.set_modified(m);
+                }
+            }
+        }
+        Ok(())
+    };
+    copy_dir(from, to)?;
+    for e in std::fs::read_dir(from).map_err(|e| e.to_string())?.flatten() {
+        let name = e.file_name();
+        if e.path().is_dir() && !name.to_string_lossy().starts_with('.') {
+            copy_dir(&e.path(), &to.join(&name))?;
+        }
+    }
+    std::fs::write(&stamp, from.to_string_lossy().as_bytes()).map_err(|e| e.to_string())
+}
+
+/// Plays the creator's element in game without touching the skin: the skin is copied to a folder of its own (only what changed since
+/// the last time), the element's @2x and 1x are written into the copy, and the gameplay preview plays the copy until it is stopped.
+fn preview_element(st: &mut Studio) {
+    let Some(dir) = st.skin_ed.dir.clone() else { return };
+    let to = std::env::temp_dir().join("skinstudio").join("element-preview");
+    let cr = &mut st.skin_ed.creator;
+    let stem = cr.doc.name.trim().trim_end_matches(".png").trim_end_matches("@2x").trim().to_string();
+    let stem = if stem.is_empty() { cr.doc.kind.file_stem() } else { stem };
+    let img = cr.ensure_rendered();
+    let written = mirror_skin(&dir, &to).and_then(|()| {
+        // (an element with frames is shown by its first one: the game would take name-0 over name)
+        let first = std::fs::read_dir(&to).ok().into_iter().flatten().flatten().any(|e| e.file_name().to_string_lossy().to_lowercase().starts_with(&format!("{}-0", stem.to_lowercase())));
+        let name = if first { format!("{stem}-0") } else { stem.clone() };
+        edit::save_png_with(&to.join(format!("{name}@2x.png")), &img, st.skin_ed.output)?;
+        let small = edit::resize(&img, img.w.div_ceil(2).max(1), img.h.div_ceil(2).max(1), Resample::Smooth);
+        edit::save_png_with(&to.join(format!("{name}.png")), &small, st.skin_ed.output)
+    });
+    match written {
+        Ok(()) => {
+            st.element_preview = Some((to, stem.clone()));
+            st.mode = crate::studio::Mode::Followpoints;
+            st.load_session = true;
+            st.reroll_map = false;
+            st.status = format!("Playing with {stem}: the skin itself is not changed");
+        }
+        Err(e) => st.status = format!("Could not prepare the preview: {e}"),
+    }
+}
+
 fn ini_page(ui: &mut Ui, st: &mut Studio) {
     let has_dir = st.skin_ed.dir.is_some();
     if crate::skin_ini::draw_page(ui, &mut st.skin_ed.ini, has_dir) {
@@ -1556,14 +2330,8 @@ fn output_page(ui: &mut Ui, st: &mut Studio) {
         small_line(ui, &format!("The result is {w} × {h} pixels"));
     }
     let mut out = st.skin_ed.output;
-    let depths: Vec<String> = edit::Depth::ALL.iter().map(|d| d.name().to_string()).collect();
-    if let Some(k) = th::dropdown_row(ui, "outdepth", "Bit depth of the file", out.depth.name(), &depths) {
-        out.depth = edit::Depth::ALL[k];
-    }
-    if out.depth == edit::Depth::Bits8 {
-        th::switch_row(ui, "outdither", "Dither when rounding to 8 bit", &mut out.dither);
-    }
-    th::note(ui, "Every edit is done in 32-bit floating point. Only the saved file is rounded: to 8 bit with dither (the usual choice), or kept at 16 bit.");
+    th::switch_row(ui, "outdither", "Dither when rounding to 8 bit", &mut out.dither);
+    th::note(ui, "Every edit is done in 32-bit floating point. Only the saved file is rounded to 8 bit, dithered for how osu! draws it. Files are always 8 bit: osu! rounds 16-bit files down without dither, which brings the bands back.");
     if out != st.skin_ed.output {
         st.skin_ed.output = out;
         let (tx, ctx) = (st.tx.clone(), st.ctx.clone());
@@ -1571,6 +2339,9 @@ fn output_page(ui: &mut Ui, st: &mut Studio) {
     }
     th::subsection_header(ui, "Scale full skin (@2x / 1x)");
     let has_dir = st.skin_ed.dir.is_some();
+    if th::switch_row(ui, "save-1x", "Saving an @2x also writes its 1x", &mut st.cfg.save_1x) {
+        st.cfg.save();
+    }
     if th::button_wide(ui, "Generate missing 1x from @2x", Kind::Purple, has_dir).clicked() {
         run_skin_scale(st, ScaleJob::DownMissing);
     }
@@ -1585,11 +2356,7 @@ fn output_page(ui: &mut Ui, st: &mut Studio) {
         run_skin_scale(st, ScaleJob::UpMissing(st.skin_ed.scale_up_mode));
     }
     th::note(ui, "Downscaling always area-averages with zero ringing. 1×1 blank PNGs are skipped, and overwritten files are backed up into .skin-studio-backup.");
-    th::subsection_header(ui, "Export");
-    if th::button_wide(ui, "Export the skin as .osk...", Kind::Purple, has_dir).clicked() {
-        st.pick(PickKind::SkinEditExportOsk);
-    }
-    th::note(ui, "Save writes the picture over the file it came from (the first original is kept in a .skin-studio-backup folder next to it); Save as writes a new file.");
+    th::note(ui, "Save writes the picture over the file it came from (the first original is kept in a .skin-studio-backup folder next to it); Save as writes a new file. Export .osk is in the toolbar.");
     // Backup restore viewer (uses cached `backups` list — zero per-frame filesystem I/O)
     if let Some(dir) = st.skin_ed.dir.clone() {
         let backups = st.skin_ed.backups.clone();
@@ -1730,8 +2497,10 @@ fn run_skin_scale(st: &mut Studio, job: ScaleJob) {
     });
 }
 
-/// The settings of one edit; true when something changed.
-fn op_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, op: &mut Op, i: usize, (iw, ih): (usize, usize), keep_aspect: &mut bool) -> bool {
+/// The settings of one edit; true when something changed. `hd`: the picture is an @2x one (a resize keeps it an even size, so its 1x
+/// is exactly half).
+#[allow(clippy::too_many_arguments)]
+fn op_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, op: &mut Op, i: usize, (iw, ih): (usize, usize), keep_aspect: &mut bool, hd: bool) -> bool {
     let mut ch = false;
     match op {
         Op::Resize { w, h, mode } => {
@@ -1770,12 +2539,22 @@ fn op_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, op: &mut Op, i: 
                 }
             });
             ui.add_space(6.0);
+            if hd && ch {
+                *w = (*w + 1) & !1;
+                *h = (*h + 1) & !1;
+                bufs.remove(&format!("rw{i}"));
+                bufs.remove(&format!("rh{i}"));
+            }
             let names: Vec<String> = Resample::ALL.iter().map(|m| m.name().to_string()).collect();
             if let Some(k) = th::dropdown_row(ui, &format!("rm{i}"), "How to resample", mode.name(), &names) {
                 *mode = Resample::ALL[k];
                 ch = true;
             }
-            th::note(ui, "Smaller always averages the pixels each new one covers, so nothing rings. Larger: Smooth blends, Crisp is sharper but never overshoots, Pixels keeps hard pixels.");
+            th::note(ui, if hd {
+                "An @2x keeps an even size, so its 1x is exactly half. Smaller always averages the pixels each new one covers, so nothing rings; larger: Smooth blends, Crisp is sharper but never overshoots, Pixels keeps hard pixels."
+            } else {
+                "Smaller always averages the pixels each new one covers, so nothing rings. Larger: Smooth blends, Crisp is sharper but never overshoots, Pixels keeps hard pixels."
+            });
         }
         Op::Flip { horizontal } => {
             let mut h = *horizontal;
@@ -1800,8 +2579,10 @@ fn op_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, op: &mut Op, i: 
                 }
             }
         }
-        Op::Trim { threshold } => {
+        Op::Trim { threshold, keep_center } => {
             ch |= slider_def(ui, &format!("tr{i}"), "Empty up to an alpha of", threshold, 0.0, 0.5, Some(0.0), |v| format!("{:.0}%", v * 100.0));
+            ch |= th::switch_row(ui, &format!("trc{i}"), "Keep it centered", keep_center);
+            th::note(ui, "osu! draws most elements by their middle: kept centered, the same is taken from opposite sides, so it stays where it was in game.");
         }
         Op::Adjust { brightness, contrast, saturation, hue } => {
             ch |= slider_def(ui, &format!("ab{i}"), "Brightness", brightness, -1.0, 1.0, Some(0.0), |v| format!("{:+.0}", v * 100.0));
@@ -1856,7 +2637,6 @@ fn op_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, op: &mut Op, i: 
             if o.fine {
                 ch |= slider_u8(ui, &format!("hx{i}"), "Halo width (px)", &mut o.rx, 1, 8);
                 o.ry = o.rx;
-                ch |= edge_row(ui, &format!("he{i}"), "Edge detector", &mut o.edge);
                 ch |= slider(ui, &format!("hm{i}"), "Line edges from", &mut o.thmi, 0.0, 255.0, |v| format!("{v:.0}"));
                 ch |= slider(ui, &format!("hM{i}"), "Line edges up to", &mut o.thma, 1.0, 255.0, |v| format!("{v:.0}"));
                 ch |= slider(ui, &format!("hn{i}"), "Details from", &mut o.thlimi, 0.0, 255.0, |v| format!("{v:.0}"));
@@ -1906,36 +2686,38 @@ fn op_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, op: &mut Op, i: 
                 ch = true;
             }
         }
-        Op::Deband { radius, threshold, iterations, grain, kind, mono, room, luma, limit, elast, narrowing, prefilter, protect, adv, target } => {
-            ch |= target_row(ui, &format!("dtg{i}"), target);
-            ch |= slider(ui, &format!("dr{i}"), "Radius", radius, 2.0, 128.0, |v| format!("{v:.0} px"));
-            ch |= slider(ui, &format!("dt{i}"), "Threshold", threshold, 1.0, 40.0, |v| format!("{v:.1} levels"));
-            let mut it = *iterations as f32;
-            if slider(ui, &format!("di{i}"), "Iterations", &mut it, 1.0, 12.0, |v| format!("{v:.0}")) {
-                *iterations = it.round().max(1.0) as usize;
-                ch = true;
-            }
-            let modes: Vec<String> = edit::DebandMode::ALL.iter().map(|m| m.name().to_string()).collect();
+        Op::Deband { radius, threshold, iterations, grain, grain_size, kind, mono, room, luma, limit, elast, protect, adv, target } => {
+            use edit::DebandMode as M;
+            let modes: Vec<String> = M::ALL.iter().map(|m| m.name().to_string()).collect();
             if let Some(k) = th::dropdown_row(ui, &format!("dmode{i}"), "Method", adv.mode.name(), &modes) {
-                adv.mode = edit::DebandMode::ALL[k];
-                if adv.mode != edit::DebandMode::Pairs && adv.thr1 == 0.0 {
+                adv.mode = M::ALL[k];
+                if adv.mode == M::Smooth && adv.thr1 == 0.0 {
                     // vszip's two extra limits: wide for the references (slopes are no reason to stop), the line limit as the threshold
                     adv.thr1 = 40.0;
                     adv.thr2 = *threshold;
                 }
                 ch = true;
             }
-            if adv.mode != edit::DebandMode::Pairs {
+            ch |= target_row(ui, &format!("dtg{i}"), target);
+            let rebuild = adv.mode.rebuilds();
+            if rebuild {
+                ch |= slider(ui, &format!("dr{i}"), "Bands up to", radius, 2.0, 128.0, |v| format!("{:.0} px wide", v * 2.0));
+            } else {
+                ch |= slider(ui, &format!("dr{i}"), "Radius", radius, 2.0, 128.0, |v| format!("{v:.0} px"));
+            }
+            ch |= slider(ui, &format!("dt{i}"), if rebuild { "Largest band step" } else { "Threshold" }, threshold, 1.0, 40.0, |v| format!("{v:.1} levels"));
+            if matches!(adv.mode, M::Relax | M::Smooth) {
+                let mut it = *iterations as f32;
+                let label = if adv.mode == M::Relax { "Relaxing" } else { "Iterations" };
+                if slider(ui, &format!("di{i}"), label, &mut it, 1.0, 12.0, |v| if adv.mode == M::Relax { format!("{:.0} passes", v * 8.0) } else { format!("{v:.0}") }) {
+                    *iterations = it.round().max(1.0) as usize;
+                    ch = true;
+                }
+            }
+            if adv.mode == M::Smooth {
                 ch |= slider(ui, &format!("dt1{i}"), "Reference limit (thr1)", &mut adv.thr1, 0.0, 40.0, |v| if v < 0.05 { "as threshold".to_string() } else { format!("{v:.1} levels") });
                 ch |= slider(ui, &format!("dt2{i}"), "Line limit (thr2)", &mut adv.thr2, 0.0, 40.0, |v| if v < 0.05 { "as threshold".to_string() } else { format!("{v:.1} levels") });
             }
-            if adv.mode == edit::DebandMode::Angle {
-                ch |= slider(ui, &format!("dab{i}"), "Gradient boost", &mut adv.angle_boost, 1.0, 4.0, |v| format!("{v:.2}x"));
-                ch |= slider(ui, &format!("dma{i}"), "Direction tolerance", &mut adv.max_angle, 0.01, 0.5, |v| format!("{v:.2}"));
-            }
-            ch |= slider(ui, &format!("dds{i}"), "Reference spread (0: even)", &mut adv.dist_sigma, 0.0, 2.0, |v| if v < 0.005 { "even".to_string() } else { format!("{v:.2}") });
-            ch |= th::switch_row(ui, &format!("dn{i}"), "Narrow the radius pass by pass", narrowing);
-            ch |= slider(ui, &format!("dp{i}"), "Prefilter blur", prefilter, 0.0, 4.0, |v| if v < 0.05 { "off".to_string() } else { format!("{v:.1} px") });
             ch |= slider(ui, &format!("dq{i}"), "Limit the change to", limit, 0.0, 16.0, |v| if v < 0.05 { "no limit".to_string() } else { format!("{v:.1} levels") });
             if *limit > 0.0 {
                 ch |= slider(ui, &format!("de{i}"), "Limit elasticity", elast, 1.1, 8.0, |v| format!("{v:.1}"));
@@ -1946,13 +2728,20 @@ fn op_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, op: &mut Op, i: 
                 ch = true;
             }
             if *kind != Grain::None {
-                ch |= slider(ui, &format!("dg{i}"), "Grain strength", grain, 0.0, 3.0, |v| format!("{v:.2} levels"));
+                let label = if *kind == Grain::Poisson { "Grain at mid-gray" } else { "Grain strength" };
+                ch |= slider(ui, &format!("dg{i}"), label, grain, 0.0, 3.0, |v| format!("{v:.2} levels"));
+                ch |= slider(ui, &format!("dgs{i}"), "Grain size", grain_size, 1.0, 6.0, |v| if v <= 1.0 { "1 px (fine)".to_string() } else { format!("{v:.1} px") });
                 ch |= th::switch_row(ui, &format!("dm{i}"), "Gray grain", mono);
+                ch |= luma_controls(ui, &format!("dl{i}"), "Grain in the dark (luma scaling)", luma);
             }
-            ch |= luma_controls(ui, &format!("dl{i}"), luma);
             ch |= mask_controls(ui, &format!("dmk{i}"), protect, false);
             ch |= th::switch_row(ui, &format!("dx{i}"), "Make room for cut-off glows", room);
-            th::note(ui, "Radius: how far it looks for pixels to average with. Threshold: how different they may be and still count as one band. Smooth and gradient-aware methods are vszip's (f3kdb) modes 6 and 7: the line limit tells a step on a slope (banding) from a detail, so the reference limit can stay wide on steep gradients. Prefilter: the banding is looked for in a blurred copy and the fine detail put back (some of the band steps come back with it, so use it only on noisy pictures). Limit: a change bigger than this is no banding and is taken back. The mask (set to away from edges) keeps it off edges and details. Poisson grain follows the brightness; blue grain has less texture than Gaussian.");
+            th::note(ui, match adv.mode {
+                M::Relax => "Rebuilds the smooth gradient the bands were rounded from, then relaxes it as far as the stored levels allow. Steps larger than the largest band step stay sharp, unless the slope around them explains them. Works on the picture as it would be saved (rounded to whole levels first), so it fits best before blur or resize.",
+                M::Curve => "Rebuilds each band as a smooth curve between its neighbors. Steps larger than the largest band step stay sharp, unless the slope around them explains them. Works on the picture as it would be saved (rounded to whole levels first), so it fits best before blur or resize.",
+                M::Rebuild => "Rebuilds each band as a straight slope between its neighbors (leaves faint creases where the slope bends).",
+                M::Smooth => "Averages nearby pixels that differ by less than the threshold. For pictures that were already blurred or resized.",
+            });
         }
     }
     ch
@@ -1962,15 +2751,6 @@ fn slider_u8(ui: &mut Ui, id: &str, label: &str, v: &mut u8, lo: u8, hi: u8) -> 
     let mut f = *v as f32;
     if slider(ui, id, label, &mut f, lo as f32, hi as f32, |x| format!("{x:.0}")) {
         *v = f.round() as u8;
-        return true;
-    }
-    false
-}
-
-fn edge_row(ui: &mut Ui, id: &str, label: &str, e: &mut Edge) -> bool {
-    let names: Vec<String> = Edge::ALL.iter().map(|k| k.name().to_string()).collect();
-    if let Some(k) = th::dropdown_row(ui, id, label, e.name(), &names) {
-        *e = Edge::ALL[k];
         return true;
     }
     false
@@ -1989,14 +2769,13 @@ fn target_row(ui: &mut Ui, id: &str, t: &mut Target) -> bool {
 fn mask_controls(ui: &mut Ui, id: &str, m: &mut Mask, with_luma: bool) -> bool {
     let mut ch = th::switch_row(ui, &format!("{id}e"), "Limit with an edge mask", &mut m.enabled);
     if m.enabled {
-        ch |= edge_row(ui, &format!("{id}d"), "Mask edge detector", &mut m.edge);
         ch |= slider(ui, &format!("{id}t"), "Mask threshold", &mut m.threshold, 1.0, 255.0, |v| format!("{v:.0}"));
         ch |= slider_u8(ui, &format!("{id}g"), "Mask grow (px)", &mut m.grow, 0, 12);
         ch |= slider_u8(ui, &format!("{id}s"), "Mask softening", &mut m.soften, 0, 6);
         ch |= th::switch_row(ui, &format!("{id}i"), "Away from the edges instead", &mut m.invert);
     }
     if with_luma {
-        ch |= luma_controls(ui, &format!("{id}l"), &mut m.luma);
+        ch |= luma_controls(ui, &format!("{id}l"), "Favor dark areas (luma scaling)", &mut m.luma);
     }
     if m.enabled || (with_luma && m.luma.scaling != 0.0) {
         ch |= th::switch_row(ui, &format!("{id}v"), "Show the mask", &mut m.show);
@@ -2007,26 +2786,72 @@ fn mask_controls(ui: &mut Ui, id: &str, m: &mut Mask, with_luma: bool) -> bool {
     ch
 }
 
-/// Luma scaling (adaptivegrain, as used by vodesfunc): more of the filter in the dark, hardly any in the light.
-fn luma_controls(ui: &mut Ui, id: &str, l: &mut LumaScale) -> bool {
-    let mut ch = slider_def(ui, &format!("{id}s"), "Favor dark areas (luma scaling)", &mut l.scaling, -20.0, 20.0, Some(0.0), |v| if v == 0.0 { "off".to_string() } else if v > 0.0 { format!("dark {v:.1}") } else { format!("bright {:.1}", -v) });
-    if l.scaling != 0.0 {
-        ch |= th::switch_row(ui, &format!("{id}a"), "Scale by the average brightness", &mut l.by_average);
-    }
-    ch
+/// Luma scaling (vsmasktools' `adg_mask`, as vsdeband's `Grainer` uses it): more of the filter in the dark, hardly any in the light.
+fn luma_controls(ui: &mut Ui, id: &str, label: &str, l: &mut LumaScale) -> bool {
+    slider_def(ui, &format!("{id}s"), label, &mut l.scaling, -20.0, 20.0, Some(0.0), |v| if v == 0.0 { "off".to_string() } else if v > 0.0 { format!("dark {v:.1}") } else { format!("bright {:.1}", -v) })
 }
 
 // ==================================================================================================================== the picture
+/// The zoom the mouse wheel asks for over a canvas, from `z` (screen points per picture pixel): one notch is one step of the
+/// zoom shown (`zoom_step`), so 100, 200, 400 and 800 % are always landed on. A trackpad's small scrolls add up to a notch.
+fn wheel_zoom(ui: &Ui, z: f32) -> Option<f32> {
+    let key = egui::Id::NULL.with("sk-wheel-zoom");
+    // in notches: a mouse wheel reports lines (one a notch), a trackpad points (40 of them a notch, as egui counts a line)
+    let dy: f32 = ui.input(|i| {
+        i.raw.events.iter().filter_map(|e| match e {
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, .. } => Some(delta.y),
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, .. } => Some(delta.y / 40.0),
+            egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Page, delta, .. } => Some(delta.y * 3.0),
+            _ => None,
+        }).sum()
+    });
+    if dy == 0.0 {
+        return None;
+    }
+    let mut acc = ui.data(|d| d.get_temp::<f32>(key).unwrap_or(0.0)) + dy;
+    let notches = acc.trunc();
+    acc -= notches;
+    ui.data_mut(|d| d.insert_temp(key, acc));
+    if notches == 0.0 {
+        return None;
+    }
+    let ppp = ui.ctx().pixels_per_point();
+    let mut pct = z * ppp * 100.0;
+    for _ in 0..notches.abs() as usize {
+        pct = zoom_step(pct, notches > 0.0);
+    }
+    Some(pct / 100.0 / ppp)
+}
+
+/// The next zoom (in % of the picture's pixels on the screen) up or down: steps of 25 % from 25 to 400 %, of 50 % to 800 % and of
+/// 100 % above, 5 % below 25 % (for very large pictures); a zoom between steps goes to the next step.
+fn zoom_step(pct: f32, up: bool) -> f32 {
+    let grid = |p: f32| if p < 25.0 { 5.0 } else if p < 400.0 { 25.0 } else if p < 800.0 { 50.0 } else { 100.0 };
+    let next = if up {
+        let g = grid(pct + 0.01);
+        ((pct / g + 1e-3).floor() + 1.0) * g
+    } else {
+        let g = grid(pct - 0.01);
+        ((pct / g - 1e-3).ceil() - 1.0) * g
+    };
+    next.clamp(5.0, 6400.0)
+}
+
 fn canvas(ui: &mut Ui, st: &mut Studio) {
     if st.skin_ed.page == SkinPage::Create {
         creator_canvas(ui, st);
         return;
     }
     let full = ui.max_rect();
+    if st.skin_ed.result.is_none() && st.skin_ed.source.is_none() {
+        empty_canvas(ui, st, full);
+        return;
+    }
     let bar = Rect::from_min_size(full.min, Vec2::new(full.width(), 44.0));
     let area = Rect::from_min_max(Pos2::new(full.left(), bar.bottom()), full.max);
     let ctx = ui.ctx().clone();
     let ppp = ctx.pixels_per_point();
+    let tx = st.tx.clone();
     let ed = &mut st.skin_ed;
     // --- the bar over the picture
     ui.painter().rect_filled(bar, 0.0, BACKGROUND5);
@@ -2039,71 +2864,88 @@ fn canvas(ui: &mut Ui, st: &mut Studio) {
     let pill = |ui: &mut Ui, r: Rect, label: &str, on: bool, tip: &str| -> bool {
         th::pill(ui, r, &format!("sk-{label}"), label, on, true, tip)
     };
-    // everything that is in the bar, with how long it stays when the bar is narrow (the larger, the sooner it goes) and the gap before it
-    let zooms: [(&str, f32); 4] = [("100%", 1.0 / ppp), ("200%", 2.0 / ppp), ("400%", 4.0 / ppp), ("800%", 8.0 / ppp)];
-    #[derive(Clone, Copy)]
-    enum Pill {
-        Show(Show, &'static str, &'static str),
-        Fit,
-        Zoom(usize),
-        Back(Bg, &'static str),
-        Boost,
+    // before / after / split, then the zoom and the background as menus, then Boost
+    for (s, label, w, tip) in [
+        (Show::After, "After", 62.0, "The picture with the edits (B or \\ to compare)"),
+        (Show::Before, "Before", 62.0, "The picture as it was loaded (B or \\ to compare)"),
+        (Show::Split, "Split", 58.0, "Before on the left, after on the right (S)"),
+    ] {
+        if pill(ui, place(w), label, ed.show == s, tip) {
+            ed.show = s;
+        }
     }
-    let mut pills: Vec<(Pill, f32, u8, f32)> = vec![
-        (Pill::Show(Show::After, "After", "The picture with the edits (B or \\ to compare)"), 62.0, 0, 0.0),
-        (Pill::Show(Show::Before, "Before", "The picture as it was loaded (B or \\ to compare)"), 62.0, 0, 0.0),
-        (Pill::Show(Show::Split, "Split", "Before on the left, after on the right (S)"), 58.0, 0, 0.0),
-        (Pill::Fit, 44.0, 0, 12.0),
-        (Pill::Zoom(0), 52.0, 2, 0.0),
-        (Pill::Zoom(1), 52.0, 3, 0.0),
-        (Pill::Zoom(2), 52.0, 4, 0.0),
-        (Pill::Zoom(3), 52.0, 5, 0.0),
-        (Pill::Back(Bg::Dark, "Black"), 52.0, 1, 12.0),
-        (Pill::Back(Bg::Grey, "Gray"), 52.0, 1, 0.0),
-        (Pill::Back(Bg::Light, "Light"), 52.0, 1, 0.0),
-        (Pill::Back(Bg::Check, "Check"), 56.0, 1, 0.0),
-        (Pill::Boost, 56.0, 2, 12.0),
-    ];
-    let fits = |p: &Vec<(Pill, f32, u8, f32)>| p.iter().map(|q| q.1 + 6.0 + q.3).sum::<f32>() + 12.0 <= bar.width();
-    while !fits(&pills) {
-        // the least important goes (the biggest zoom first), but what always stays stays
-        let Some(k) = pills.iter().enumerate().filter(|(_, q)| q.2 > 0).max_by_key(|(_, q)| q.2).map(|(k, _)| k) else { break };
-        pills.remove(k);
-    }
-    for (pill_kind, w, _, gap) in pills {
-        x.set(x.get() + gap);
-        let r = place(w);
-        match pill_kind {
-            Pill::Show(s, label, tip) => {
-                if pill(ui, r, label, ed.show == s, tip) {
-                    ed.show = s;
-                }
+    x.set(x.get() + 12.0);
+    let zooms: [(&str, f32); 5] = [("Fit", 0.0), ("100%", 1.0 / ppp), ("200%", 2.0 / ppp), ("400%", 4.0 / ppp), ("800%", 8.0 / ppp)];
+    let zoom_now = zooms.iter().find(|(_, z)| (ed.zoom - z).abs() < 1e-3).map(|(l, _)| l.to_string()).unwrap_or_else(|| format!("{:.0}%", ed.zoom * ppp * 100.0));
+    let zl = format!("Zoom: {zoom_now}");
+    let zr = place(th::menu_chip_width(ui, &zl));
+    let zresp = th::menu_chip(ui, zr, "sk-zoom", &zl, "How big the picture is shown (the wheel zooms too; F or 0 fits it, 1 is 100%)");
+    egui::Popup::menu(&zresp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).gap(4.0).show(|ui| {
+        ui.set_width(290.0);
+        ui.spacing_mut().item_spacing = Vec2::ZERO;
+        for (label, z) in zooms {
+            if crate::ui::menu_row(ui, label, if label == "Fit" { "F" } else if label == "100%" { "1" } else { "" }, if label == "Fit" { "Fit the picture in the window" } else { "One pixel of the picture is this many pixels of the screen" }, true) {
+                ed.zoom = z;
+                ed.pan = Vec2::ZERO;
+                ui.close();
             }
-            Pill::Fit => {
-                if pill(ui, r, "Fit", ed.zoom == 0.0, "Fit the picture in the window (F or 0)") {
-                    ed.zoom = 0.0;
-                    ed.pan = Vec2::ZERO;
-                }
-            }
-            Pill::Zoom(i) => {
-                let (label, z) = zooms[i];
-                let tip = if i == 0 { "Show at 100%: one picture pixel per screen pixel (1)" } else { "Show the picture at this size: one pixel of it is this many pixels of the screen" };
-                if pill(ui, r, label, (ed.zoom - z).abs() < 1e-3, tip) {
-                    ed.zoom = z;
-                    ed.pan = Vec2::ZERO;
-                }
-            }
-            Pill::Back(b, label) => {
-                if pill(ui, r, label, ed.bg == b, "What is behind the picture") {
+        }
+        ui.add_space(6.0);
+        // going between a picture's 1x and @2x keeps it where it is on the screen: at 800% on the @2x, the 1x is shown at 1600%
+        th::switch_row(ui, "sk-pair-zoom", "Same size for 1x and @2x", &mut ed.pair_zoom);
+    });
+    let backs: [(Bg, &str); 4] = [(Bg::Dark, "Black"), (Bg::Grey, "Gray"), (Bg::Light, "Light"), (Bg::Check, "Checker")];
+    // (in a narrow window the menu goes by the colour alone, and goes when even that has no room)
+    let bname = backs.iter().find(|(b, _)| *b == ed.bg).map(|(_, l)| *l).unwrap_or("Black");
+    let room = |w: f32| x.get() + w <= bar.right() - 12.0;
+    let bl = [format!("Background: {bname}"), bname.to_string()].into_iter().find(|l| room(th::menu_chip_width(ui, l)));
+    if let Some(bl) = bl {
+        let br = place(th::menu_chip_width(ui, &bl));
+        let bresp = th::menu_chip(ui, br, "sk-back", &bl, "What is behind the picture");
+        egui::Popup::menu(&bresp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).gap(4.0).show(|ui| {
+            ui.set_width(150.0);
+            ui.spacing_mut().item_spacing = Vec2::ZERO;
+            for (b, label) in backs {
+                if crate::ui::menu_row(ui, label, "", "What is behind the picture", true) {
                     ed.bg = b;
+                    ui.close();
                 }
             }
-            Pill::Boost => {
-                if pill(ui, r, "Boost", ed.boost, "Amplify dark tones and banding on screen (does not affect saved file)") {
-                    ed.boost = !ed.boost;
-                    ed.tex = [None, None];
+        });
+    }
+    x.set(x.get() + 6.0);
+    if x.get() + 56.0 <= bar.right() - 12.0 && pill(ui, place(56.0), "Boost", ed.boost, "Amplify dark tones and banding on screen (does not affect saved file)") {
+        ed.boost = !ed.boost;
+        ed.tex = [None, None];
+    }
+    // the first original of the file (when it was saved over): Before shows it instead of the file as it was opened
+    let original = ed.original_picture();
+    if original.is_some() && x.get() + 76.0 <= bar.right() - 12.0 && pill(ui, place(76.0), "Original", ed.compare_original, "Before shows the first original of this file (kept in .skin-studio-backup), not the file as it was opened") {
+        ed.compare_original = !ed.compare_original;
+    }
+    // the frames of an animation: step through them, the view stays where it is
+    let mut go_to: Option<PathBuf> = None;
+    if let Some(cur) = ed.current.clone() {
+        let frames = ed.frames_of(&cur);
+        if let Some(k) = frames.iter().position(|p| *p == cur).filter(|_| frames.len() > 1) {
+            let label = format!("Frame {} / {}", k + 1, frames.len());
+            let lw = ui.painter().layout_no_wrap(label.clone(), FontId::new(13.5, th::semibold()), CONTENT1).size().x + 12.0;
+            if x.get() + 6.0 + 2.0 * 30.0 + lw + 12.0 <= bar.right() - 12.0 {
+                x.set(x.get() + 6.0);
+                if pill(ui, place(30.0), "‹", false, "The frame before (,)") || ui.input(|i| i.key_pressed(egui::Key::Comma)) {
+                    go_to = Some(frames[(k + frames.len() - 1) % frames.len()].clone());
+                }
+                let lr = place(lw);
+                ui.painter().text(lr.center(), Align2::CENTER_CENTER, label, FontId::new(13.5, th::semibold()), CONTENT2);
+                if pill(ui, place(30.0), "›", false, "The next frame (.)") || ui.input(|i| i.key_pressed(egui::Key::Period)) {
+                    go_to = Some(frames[(k + 1) % frames.len()].clone());
                 }
             }
+        }
+    }
+    if let Some(p) = go_to {
+        if ui.ctx().memory(|m| m.focused().is_none()) {
+            let _ = ed.open_picture(&p, Some((&tx, &ctx)));
         }
     }
 
@@ -2115,7 +2957,10 @@ fn canvas(ui: &mut Ui, st: &mut Studio) {
         ui.painter().text(area.center(), Align2::CENTER_CENTER, msg, f, LIGHT3);
         return;
     };
-    let before = ed.source.clone().unwrap_or_else(|| after.clone());
+    let before = match original.filter(|_| ed.compare_original) {
+        Some(o) => o,
+        None => ed.source.clone().unwrap_or_else(|| after.clone()),
+    };
     let (iw, ih) = (after.w as f32, after.h as f32);
     // Dedicated 30 px bottom status strip so the caption always has clean contrast on every background.
     let stage = Rect::from_min_max(area.min, Pos2::new(area.right(), (area.bottom() - 30.0).max(area.top() + 1.0)));
@@ -2138,10 +2983,8 @@ fn canvas(ui: &mut Ui, st: &mut Studio) {
         ed.pan += resp.drag_delta();
     }
     if resp.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll.abs() > 0.1 {
+        if let Some(new) = wheel_zoom(ui, z) {
             let old = z;
-            let new = (old * (scroll * 0.003).exp()).clamp(0.02, 64.0);
             if let Some(m) = ui.input(|i| i.pointer.hover_pos()) {
                 // keep the point under the pointer where it is
                 let c = stage.center() + ed.pan;
@@ -2315,9 +3158,7 @@ fn creator_canvas(ui: &mut Ui, st: &mut Studio) {
         ed.pan += resp.drag_delta();
     }
     if resp.hovered() {
-        let scroll = ui.input(|i| i.smooth_scroll_delta.y);
-        if scroll.abs() > 0.1 {
-            let new = (z0 * (scroll * 0.003).exp()).clamp(0.02, 64.0);
+        if let Some(new) = wheel_zoom(ui, z0) {
             if let Some(m) = ui.input(|i| i.pointer.hover_pos()) {
                 let c = stage.center() + ed.pan;
                 ed.pan = (m - stage.center()) - (m - c) * (new / z0);
@@ -2386,7 +3227,7 @@ fn creator_canvas(ui: &mut Ui, st: &mut Studio) {
     // --- bottom status strip
     ui.painter().rect_filled(status_bar, 0.0, BACKGROUND5);
     ui.painter().line_segment([status_bar.left_top(), status_bar.right_top()], Stroke::new(1.0, Color32::from_white_alpha(12)));
-    let stem = ed.creator.doc.name.trim();
+    let stem = ed.creator.doc.name.trim().to_string();
     let stem = if stem.is_empty() { ed.creator.doc.kind.file_stem() } else { stem };
     let boost_tag = if ed.boost { "   Boost on" } else { "" };
     let info = format!("{stem}@2x.png   {} × {} px  (1x: {} × {})   {:.0}%{boost_tag}", img.w, img.h, (img.w / 2).max(1), (img.h / 2).max(1), z * ppp * 100.0);
@@ -2417,6 +3258,96 @@ mod tests {
     }
 
     #[test]
+    fn the_wheel_zooms_in_steps_that_land_on_whole_multiples() {
+        // up from 100 % by 25 to 400, then by 50 to 800, then by 100
+        let mut p = 100.0;
+        let mut seen = vec![];
+        for _ in 0..24 {
+            p = zoom_step(p, true);
+            seen.push(p);
+        }
+        for z in [200.0, 400.0, 800.0, 1200.0] {
+            assert!(seen.contains(&z), "{z} in {seen:?}");
+        }
+        assert_eq!(&seen[..3], &[125.0, 150.0, 175.0]);
+        assert_eq!(zoom_step(400.0, true), 450.0);
+        assert_eq!(zoom_step(400.0, false), 375.0);
+        assert_eq!(zoom_step(800.0, false), 750.0);
+        // an odd zoom (Fit) goes to the next step either way
+        assert_eq!(zoom_step(137.0, true), 150.0);
+        assert_eq!(zoom_step(137.0, false), 125.0);
+        assert_eq!(zoom_step(25.0, false), 20.0);
+        assert_eq!(zoom_step(5.0, false), 5.0);
+    }
+
+    #[test]
+    fn an_osk_opens_from_its_list_and_is_unpacked_as_it_is_used() {
+        let d = tmp("lazyosk");
+        let osk = d.join(format!("lazy-{}.osk", std::process::id()));
+        {
+            use std::io::Write;
+            let mut z = zip::ZipWriter::new(std::fs::File::create(&osk).unwrap());
+            let o = zip::write::SimpleFileOptions::default();
+            z.start_file("skin.ini", o).unwrap();
+            z.write_all(b"[General]\nName: Lazy\n").unwrap();
+            for name in ["hitcircle.png", "fonts/score-0.png"] {
+                z.start_file(name, o).unwrap();
+                let p = d.join("pic.png");
+                edit::save_png(&p, &picture(6, 4)).unwrap();
+                z.write_all(&std::fs::read(&p).unwrap()).unwrap();
+            }
+            z.start_file("normal-hitnormal.wav", o).unwrap();
+            z.write_all(b"RIFF").unwrap();
+            z.finish().unwrap();
+        }
+        let mut ed = SkinEditor::default();
+        ed.open_skin(&osk).unwrap();
+        let dir = ed.dir.clone().unwrap();
+        // listed at once, skin.ini read, the pictures not there yet
+        assert_eq!(ed.files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), vec!["hitcircle.png", "fonts/score-0.png"]);
+        assert_eq!(ed.ini.name, "Lazy");
+        assert!(!dir.join("hitcircle.png").exists());
+        // a picture opened first is unpacked then
+        ed.open_picture(&dir.join("hitcircle.png"), None).unwrap();
+        assert_eq!(ed.source.as_ref().unwrap().w, 6);
+        // packing finishes it: everything is there, and the next open uses the folder as it is
+        ed.filling().unwrap().finish().unwrap();
+        assert!(dir.join("fonts").join("score-0.png").is_file() && dir.join("normal-hitnormal.wav").is_file());
+        std::fs::write(dir.join("hitcircle.png"), b"edited").unwrap();
+        let mut again = SkinEditor::default();
+        again.open_skin(&osk).unwrap();
+        assert!(again.filling().is_none());
+        assert_eq!(std::fs::read(dir.join("hitcircle.png")).unwrap(), b"edited");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn going_between_1x_and_2x_keeps_the_picture_where_it_is() {
+        let d = tmp("pair");
+        edit::save_png(&d.join("cursor@2x.png"), &picture(40, 20)).unwrap();
+        edit::save_png(&d.join("cursor.png"), &picture(20, 10)).unwrap();
+        edit::save_png(&d.join("hitcircle.png"), &picture(20, 10)).unwrap();
+        let mut ed = SkinEditor::default();
+        ed.open_skin(&d).unwrap();
+        ed.open_picture(&d.join("cursor@2x.png"), None).unwrap();
+        (ed.zoom, ed.pan) = (8.0, Vec2::new(30.0, -12.0));
+        // the 1x is shown twice as large, in the same place: the same size on the screen
+        ed.open_picture(&d.join("cursor.png"), None).unwrap();
+        assert_eq!((ed.zoom, ed.pan), (16.0, Vec2::new(30.0, -12.0)));
+        ed.open_picture(&d.join("cursor@2x.png"), None).unwrap();
+        assert_eq!(ed.zoom, 8.0);
+        // another picture is fit anew, and so is the pair with the switch off
+        ed.open_picture(&d.join("hitcircle.png"), None).unwrap();
+        assert_eq!((ed.zoom, ed.pan), (0.0, Vec2::ZERO));
+        ed.open_picture(&d.join("cursor@2x.png"), None).unwrap();
+        (ed.zoom, ed.pair_zoom) = (8.0, false);
+        ed.open_picture(&d.join("cursor.png"), None).unwrap();
+        assert_eq!(ed.zoom, 0.0);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn a_skin_folder_lists_its_pictures_with_their_sizes() {
         let d = tmp("list");
         edit::save_png(&d.join("hitcircle.png"), &picture(20, 10)).unwrap();
@@ -2427,8 +3358,12 @@ mod tests {
         let mut ed = SkinEditor::default();
         ed.open_skin(&d).unwrap();
         let names: Vec<&str> = ed.files.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(names, vec!["extra/cursor.png", "hitcircle.png", "hitcircle@2x.png"]);
-        assert_eq!(ed.files[2].size, Some((40, 20)));
+        // the skin's own pictures first, then those of its sub folders
+        assert_eq!(names, vec!["hitcircle.png", "hitcircle@2x.png", "extra/cursor.png"]);
+        // the sizes come with the thumbnails (reading every picture's header first made a large skin take seconds to open)
+        assert_eq!(ed.files[1].size, None);
+        ed.got_thumb(&egui::Context::default(), ed.thumb_gen, ed.files[1].path.clone(), (40, 20), [1, 1], vec![0; 4]);
+        assert_eq!(ed.files[1].size, Some((40, 20)));
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -2463,7 +3398,7 @@ mod tests {
         // an .osk of the folder has the pictures and not the backup
         let osk = d.join("out.osk");
         std::fs::write(d.join("skin.ini"), "[General]\nName: x\n").unwrap();
-        let n = ed.export_osk(&osk).unwrap();
+        let n = SkinEditor::pack_osk(ed.dir.as_deref().unwrap(), &osk).unwrap();
         assert!(n >= 3);
         let mut zip = zip::ZipArchive::new(std::fs::File::open(&osk).unwrap()).unwrap();
         let names: Vec<String> = (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().to_string()).collect();
@@ -2532,11 +3467,11 @@ mod tests {
         let ctx = egui::Context::default();
         let mut ed = SkinEditor::default();
         ed.thumb_gen = 3;
-        ed.got_thumb(&ctx, 2, PathBuf::from("a.png"), [1, 1], vec![0, 0, 0, 255]);
+        ed.got_thumb(&ctx, 2, PathBuf::from("a.png"), (1, 1), [1, 1], vec![0, 0, 0, 255]);
         assert!(ed.thumbs.is_empty());
-        ed.got_thumb(&ctx, 3, PathBuf::from("a.png"), [1, 1], vec![0, 0, 0, 255]);
+        ed.got_thumb(&ctx, 3, PathBuf::from("a.png"), (1, 1), [1, 1], vec![0, 0, 0, 255]);
         assert_eq!(ed.thumbs.len(), 1);
-        ed.got_thumb(&ctx, 3, PathBuf::from("b.png"), [2, 2], vec![0; 3]);
+        ed.got_thumb(&ctx, 3, PathBuf::from("b.png"), (2, 2), [2, 2], vec![0; 3]);
         assert_eq!(ed.thumbs.len(), 1, "a broken one is ignored");
     }
 
@@ -2608,7 +3543,7 @@ mod tests {
         edit::save_png(&file, &picture(64, 32)).unwrap();
         st.skin_ed.open_skin(&d).unwrap();
         st.skin_ed.open_picture(&file, None).unwrap();
-        st.skin_ed.ops = vec![Op::Adjust { brightness: 0.1, contrast: 0.0, saturation: 0.0, hue: 0.0 }, Op::deband(0.5, 0.0), Op::Trim { threshold: 0.0 }, Op::Tint { rgb: [1.0, 0.0, 0.0], strength: 0.3 }, Op::Rotate { quarter_turns: 1 }, Op::Crop { x: 0, y: 0, w: 5, h: 5 }];
+        st.skin_ed.ops = vec![Op::Adjust { brightness: 0.1, contrast: 0.0, saturation: 0.0, hue: 0.0 }, Op::deband(0.5, 0.0), Op::Trim { threshold: 0.0, keep_center: true }, Op::Tint { rgb: [1.0, 0.0, 0.0], strength: 0.3 }, Op::Rotate { quarter_turns: 1 }, Op::Crop { x: 0, y: 0, w: 5, h: 5 }];
         let (img, dims) = compute(st.skin_ed.source.as_ref().unwrap(), &st.skin_ed.ops);
         st.skin_ed.dims = dims;
         st.skin_ed.result = Some(Arc::new(img));
@@ -2623,6 +3558,49 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_batch_fits_each_picture_brings_the_1x_along_and_can_be_undone() {
+        let ctx = egui::Context::default();
+        let mut st = Studio::new(ctx.clone());
+        st.cfg.save_1x = true;
+        let d = tmp("batch");
+        let (hd, sd, other) = (d.join("hitcircle@2x.png"), d.join("hitcircle.png"), d.join("approachcircle.png"));
+        edit::save_png(&hd, &picture(64, 64)).unwrap();
+        edit::save_png(&sd, &picture(32, 32)).unwrap();
+        edit::save_png(&other, &picture(40, 40)).unwrap();
+        let bytes = |p: &Path| std::fs::read(p).unwrap();
+        let (b_hd, b_sd, b_other) = (bytes(&hd), bytes(&sd), bytes(&other));
+        st.skin_ed.open_skin(&d).unwrap();
+        st.skin_ed.open_picture(&hd, None).unwrap();
+        run_batch(&mut st, vec![hd.clone(), sd.clone(), other.clone()], vec![Op::Blur { sigma: 2.0 }]);
+        // (the thumbnails of the list come in too)
+        let modified = loop {
+            if let Msg::SkinReloadFiles { modified, .. } = st.rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap() {
+                break modified;
+            }
+        };
+        st.skin_ed.after_disk_mutation(&modified, None, &st.tx.clone(), &ctx);
+        // the 1x is the @2x of the batch made small, not the old 1x blurred
+        let new_hd = edit::load_png(&hd).unwrap();
+        let want_sd = edit::resize(&new_hd, 32, 32, Resample::Smooth);
+        let got_sd = edit::load_png(&sd).unwrap();
+        let far = |a: &Img, b: &Img| a.px.iter().zip(&b.px).map(|(p, q)| (p[0] - q[0]).abs().max((p[3] - q[3]).abs())).fold(0.0f32, f32::max) * 255.0;
+        // (on average: the dither of each saved file moves single pixels by up to a level and a half)
+        let mean = |a: &Img, b: &Img| a.px.iter().zip(&b.px).map(|(p, q)| (p[0] - q[0]).abs().max((p[3] - q[3]).abs())).sum::<f32>() * 255.0 / a.px.len() as f32;
+        assert!(mean(&got_sd, &want_sd) <= 1.0, "{}", mean(&got_sd, &want_sd));
+        // a 1x picture set up from an @2x gets half the blur
+        let src = picture(40, 40);
+        let got = edit::load_png(&other).unwrap();
+        let (half, full) = (edit::apply(&src, &Op::Blur { sigma: 1.0 }), edit::apply(&src, &Op::Blur { sigma: 2.0 }));
+        assert!(far(&got, &half) < far(&got, &full), "half {} full {}", far(&got, &half), far(&got, &full));
+        // and it all goes back
+        assert!(st.skin_ed.last_batch);
+        undo_batch(&mut st, &d);
+        assert_eq!((bytes(&hd), bytes(&sd), bytes(&other)), (b_hd, b_sd, b_other));
+        assert!(!st.skin_ed.last_batch && !d.join(".skin-studio-backup").join("last-batch").exists());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -35,13 +35,15 @@ fn smooth_edge(d: f32) -> f32 {
 
 /// Renders a w x h unit shape (centerd on 0,0, y down) at `density` pixels per unit. `shade(x, y)` returns straight
 /// RGBA; 4x4 samples per pixel are averaged (premultiplied), so edges are exact area coverage.
-fn raster(w: f32, h: f32, density: f32, shade: impl Fn(f32, f32) -> [f32; 4]) -> (usize, usize, Vec<u8>) {
+fn raster(w: f32, h: f32, density: f32, shade: impl Fn(f32, f32) -> [f32; 4] + Sync) -> (usize, usize, Vec<u8>) {
+    use rayon::prelude::*;
     const SS: usize = 4;
     let (pw, ph) = ((w * density).ceil() as usize, (h * density).ceil() as usize);
     // the image covers exactly pw/density units; keep it centerd
     let (uw, uh) = (pw as f32 / density, ph as f32 / density);
-    let mut out = Vec::with_capacity(pw * ph * 4);
-    for py in 0..ph {
+    let mut out = vec![0u8; pw * ph * 4];
+    // the rows on all cores
+    out.par_chunks_mut((pw * 4).max(1)).enumerate().for_each(|(py, row)| {
         for px in 0..pw {
             let mut acc = [0.0f32; 4];
             for sy in 0..SS {
@@ -56,9 +58,9 @@ fn raster(w: f32, h: f32, density: f32, shade: impl Fn(f32, f32) -> [f32; 4]) ->
                 }
             }
             let n = (SS * SS) as f32;
-            out.extend_from_slice(&[(acc[0] / n * 255.0 + 0.5) as u8, (acc[1] / n * 255.0 + 0.5) as u8, (acc[2] / n * 255.0 + 0.5) as u8, (acc[3] / n * 255.0 + 0.5) as u8]);
+            row[px * 4..px * 4 + 4].copy_from_slice(&[(acc[0] / n * 255.0 + 0.5) as u8, (acc[1] / n * 255.0 + 0.5) as u8, (acc[2] / n * 255.0 + 0.5) as u8, (acc[3] / n * 255.0 + 0.5) as u8]);
         }
-    }
+    });
     (pw, ph, out)
 }
 
@@ -190,7 +192,7 @@ pub fn add_to_sheet(sheet: &mut Sheet, scale: f32, ss: f32) {
     let d = scale * ss * 2.0; // pixels per object unit: twice what the screen shows, for headroom when pieces grow
     let white = |a: f32| [1.0, 1.0, 1.0, a];
     let gray = |b: f32, a: f32| [b, b, b, a];
-    let put = |sheet: &mut Sheet, key: &str, w: f32, h: f32, density: f32, f: &dyn Fn(f32, f32) -> [f32; 4]| {
+    let put = |sheet: &mut Sheet, key: &str, w: f32, h: f32, density: f32, f: &(dyn Fn(f32, f32) -> [f32; 4] + Sync)| {
         let (pw, ph, px) = raster(w, h, density, f);
         sheet.add_image(key, pw as u32, ph as u32, &px, density);
     };

@@ -34,6 +34,130 @@ fn quantize(v: f32, x: usize, y: usize, channel: usize) -> u8 {
     ((v * 255.0 + noise).floor()).clamp(0.0, 255.0) as u8
 }
 
+/// The side of the blue-noise tile the saved files are dithered with.
+const BLUE: usize = 64;
+
+/// A tile of blue-noise thresholds (0 to 1, each value once), made once by Ulichney's void-and-cluster method on a torus: neighbouring
+/// pixels get thresholds far apart and there is no direction or period in it, so a dithered gradient shows an even fine grain and no
+/// pattern. (Interleaved-gradient noise, used before, has diagonal lines in it that beat against round glows into spirals.)
+static BLUE_TILE: std::sync::LazyLock<Vec<f32>> = std::sync::LazyLock::new(blue_tile);
+
+fn blue_tile() -> Vec<f32> {
+    let n = BLUE * BLUE;
+    // the energy one pixel adds around itself: a Gaussian of sigma 1.5 on the torus
+    let kernel: Vec<f32> = (0..n)
+        .map(|i| {
+            let d = |v: usize| (v.min(BLUE - v)) as f32;
+            let (dx, dy) = (d(i % BLUE), d(i / BLUE));
+            (-(dx * dx + dy * dy) / (2.0 * 1.5 * 1.5)).exp()
+        })
+        .collect();
+    let at = |p: usize, q: usize| kernel[((q / BLUE + BLUE - p / BLUE) % BLUE) * BLUE + (q % BLUE + BLUE - p % BLUE) % BLUE];
+    // the energy every pixel gets from the pixels set in `on`
+    let energy = |on: &[bool]| -> Vec<f32> { (0..n).map(|q| (0..n).filter(|&p| on[p]).map(|p| at(p, q)).sum()).collect() };
+    let bump = |e: &mut [f32], p: usize, s: f32| e.iter_mut().enumerate().for_each(|(q, v)| *v += s * at(p, q));
+    // the set (`want`) or empty pixel with the most (`most`) or the least energy
+    let pick = |e: &[f32], on: &[bool], want: bool, most: bool| -> usize {
+        let mut best = usize::MAX;
+        for i in (0..n).filter(|&i| on[i] == want) {
+            if best == usize::MAX || (most && e[i] > e[best]) || (!most && e[i] < e[best]) {
+                best = i;
+            }
+        }
+        best
+    };
+    // a first pattern of a tenth of the pixels (fixed, from a hash), then evened out: the tightest cluster moves to the largest void
+    let mut on: Vec<bool> = (0..n).map(|i| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(17).wrapping_mul(0xbf58_476d_1ce4_e5b9) >> 54 < 102).collect();
+    let mut e = energy(&on);
+    loop {
+        let c = pick(&e, &on, true, true);
+        on[c] = false;
+        bump(&mut e, c, -1.0);
+        let v = pick(&e, &on, false, false);
+        on[v] = true;
+        bump(&mut e, v, 1.0);
+        if v == c {
+            break;
+        }
+    }
+    let ones = on.iter().filter(|&&b| b).count();
+    let mut rank = vec![0usize; n];
+    // ranks below the first pattern: take its tightest clusters away one by one
+    let (mut o, mut eo) = (on.clone(), e.clone());
+    for r in (0..ones).rev() {
+        let c = pick(&eo, &o, true, true);
+        o[c] = false;
+        bump(&mut eo, c, -1.0);
+        rank[c] = r;
+    }
+    // ranks above it: fill the largest void each time, and from half on the tightest cluster of what is still empty
+    let mut empty_e = energy(&on.iter().map(|b| !b).collect::<Vec<_>>());
+    for r in ones..n {
+        let v = if r < n / 2 { pick(&e, &on, false, false) } else { pick(&empty_e, &on, false, true) };
+        on[v] = true;
+        bump(&mut e, v, 1.0);
+        bump(&mut empty_e, v, -1.0);
+        rank[v] = r;
+    }
+    rank.iter().map(|&r| (r as f32 + 0.5) / n as f32).collect()
+}
+
+/// The dither threshold (0 to 1) of pixel (x, y) in the saved files.
+fn blue_at(x: usize, y: usize) -> f32 {
+    BLUE_TILE[(y % BLUE) * BLUE + x % BLUE]
+}
+
+/// A premultiplied pixel as straight 8-bit RGBA, rounded for the screen. osu! draws a sprite as `color * alpha + behind * (1 - alpha)`
+/// and rounds that to 8 bits, so it is that product that has to come out dithered, not the color and the alpha each on their own: a
+/// soft dark glow whose color and alpha are both smooth still shows bands where their product is only a level or two. So the alpha is
+/// dithered, and each color becomes the 8-bit value nearest its own whose product with that alpha rounds to the dithered product. One
+/// noise value for all four channels, so a grey stays grey and white stays white. Without `dither` it is plain rounding; with
+/// `keep_whole`, a pixel whose color and alpha are whole 8-bit levels already is kept as it is (an untouched picture comes back exactly).
+///
+/// The dither is triangular (TPDF, the sum of two uniform ones, here the blue noise remapped to that shape): plain (rectangular)
+/// dither has no noise at all where the value is a whole level and the most half way between, so a slow gradient shows rings of
+/// clean single-level pixels at every level (bands again, and on a screen whose near-black greys are tinted, rings of one tint each).
+/// Triangular dither makes the noise the same everywhere. It needs a level of room on both sides, so within a level of black or of
+/// the top it eases back into the rectangular one (which never leaves the range and keeps the average there).
+pub fn screen_u8(p: [f32; 4], x: usize, y: usize, dither: bool, keep_whole: bool) -> [u8; 4] {
+    let a = p[3].clamp(0.0, 1.0) * 255.0;
+    let straight = |k: usize| if p[3] > 1e-6 { (p[k] / p[3]).clamp(0.0, 1.0) * 255.0 } else { 0.0 };
+    let c = [straight(0), straight(1), straight(2)];
+    let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+    if !dither || (keep_whole && whole(a) && c.iter().all(|v| whole(*v))) {
+        return [c[0].round() as u8, c[1].round() as u8, c[2].round() as u8, a.round() as u8];
+    }
+    let u = blue_at(x, y);
+    let tri = if u < 0.5 { (2.0 * u).sqrt() - 1.0 } else { 1.0 - (2.0 - 2.0 * u).sqrt() };
+    // `v` (0 to `top`) dithered to a whole level; a whole level stays (a flat fill gets no noise)
+    let dither_to = |v: f32, top: f32| {
+        if whole(v) {
+            return v.round().clamp(0.0, top);
+        }
+        let w = v.min(top - v).clamp(0.0, 1.0);
+        (v + (1.0 - w) * (u - 0.5) + w * tri + 0.5).floor().clamp(0.0, top)
+    };
+    // (a trace an edit leaves in empty space is no glow; anything above a 64th of a level is dithered, so a faint tail keeps its
+    // average instead of being cut to nothing below a quarter of a level)
+    let al = if a <= 1.0 / 64.0 || a >= 255.0 - 1.0 / 64.0 { a.round() } else { dither_to(a, 255.0) };
+    let ai = al as i32;
+    let mut out = [0, 0, 0, ai as u8];
+    for k in 0..3 {
+        let near = c[k].round() as i32;
+        out[k] = if ai == 0 {
+            near
+        } else {
+            // the color's product with the alpha as it was rounded (white over its alpha stays exactly white)
+            let target = dither_to(c[k] * al / 255.0, al) as i32;
+            // the colors whose product with the alpha rounds to the target, as the screen rounds it
+            let lo = ((target * 255 - 127) as f32 / al).ceil() as i32;
+            let hi = (target * 255 + 127) / ai;
+            near.clamp(lo.max(0), hi.min(255))
+        } as u8;
+    }
+    out
+}
+
 impl Img {
     pub fn new(w: usize, h: usize) -> Img {
         Img { w, h, px: vec![[0.0; 4]; w * h] }
@@ -58,18 +182,8 @@ impl Img {
         let row_fn = |(y, row_out): (usize, &mut [u8])| {
             let row_px = &self.px[y * w..y * w + row_out.len() / 4];
             for (x, p) in row_px.iter().enumerate() {
-                let a = p[3];
-                let (r, g, b) = if a > 1e-6 {
-                    let inv = 1.0 / a;
-                    (p[0] * inv, p[1] * inv, p[2] * inv)
-                } else {
-                    (0.0, 0.0, 0.0)
-                };
                 let o = x * 4;
-                row_out[o] = quantize(r, x, y, 0);
-                row_out[o + 1] = quantize(g, x, y, 1);
-                row_out[o + 2] = quantize(b, x, y, 2);
-                row_out[o + 3] = quantize(a, x, y, 3);
+                row_out[o..o + 4].copy_from_slice(&screen_u8(*p, x, y, true, false));
             }
         };
         if self.px.len() >= PAR_THRESHOLD {

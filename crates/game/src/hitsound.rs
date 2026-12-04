@@ -111,7 +111,7 @@ pub fn events(map: &Beatmap) -> Vec<HitEvent> {
             }
         }
     }
-    ev.sort_by(|a, b| a.time.partial_cmp(&b.time).unwrap());
+    ev.sort_by(|a, b| a.time.total_cmp(&b.time));
     ev
 }
 
@@ -134,7 +134,7 @@ pub fn loops(map: &Beatmap) -> Vec<LoopEvent> {
             Kind::Circle => {}
         }
     }
-    v.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
+    v.sort_by(|a, b| a.start.total_cmp(&b.start));
     v
 }
 

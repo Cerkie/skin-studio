@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::ViewportId;
-use preview_window::session::{Prepared, Session};
+use preview_window::session::{Fading, Session};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{StartCause, WindowEvent};
@@ -53,6 +53,7 @@ struct Live {
     ctx: egui::Context,
     egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
+    blur: crate::blur::Blur,
     studio: Studio,
     session: Option<Session>,
     /// A skin sheet being rasterized for the current window size.
@@ -66,6 +67,8 @@ struct Live {
     /// The skin editor was open on the last frame, and the gameplay was playing when it was opened.
     was_in_skin: bool,
     resume_after_skin: bool,
+    /// The music of sessions that were replaced, easing out.
+    fading: Vec<Fading>,
 }
 
 pub struct App {
@@ -100,18 +103,13 @@ fn app_icon() -> Option<winit::window::Icon> {
     winit::window::Icon::from_rgba(buf[..(info.width * info.height * 4) as usize].to_vec(), info.width, info.height).ok()
 }
 
-/// Points per pixel of the interface: the system's scaling times the chosen size, or (automatic) a little more in a tall window.
+/// Points per pixel of the interface: the system's scaling times the chosen size.
 fn ui_scale(window: &Window, chosen: f32) -> f32 {
-    let sf = window.scale_factor() as f32;
-    if chosen >= 0.5 {
-        return sf * chosen;
-    }
-    let h = window.inner_size().height as f32;
-    (sf * (h / (sf * 900.0)).clamp(1.0, 1.6)).max(1.0)
+    window.scale_factor() as f32 * chosen.clamp(0.5, 2.0)
 }
 
-/// The interface sizes to step through with the keyboard and to pick from the settings (as factors; 0 is automatic).
-pub const UI_SIZES: [f32; 11] = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+/// The interface sizes to step through with the keyboard (as factors, 10% apart).
+pub const UI_SIZES: [f32; 16] = [0.5, 0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, 1.8, 1.9, 2.0];
 
 /// The next size up or down from `current` (the factor in use now).
 pub fn next_ui_size(current: f32, up: bool) -> f32 {
@@ -135,7 +133,7 @@ impl ApplicationHandler for App {
         if self.live.is_some() {
             return;
         }
-        let mut attrs = Window::default_attributes().with_title("skin studio").with_inner_size(LogicalSize::new(1600.0, 940.0)).with_min_inner_size(LogicalSize::new(1280.0, 720.0));
+        let mut attrs = Window::default_attributes().with_title("skin studio").with_inner_size(LogicalSize::new(1600.0, 940.0)).with_min_inner_size(LogicalSize::new(1280.0, 720.0)).with_visible(false);
         #[cfg(windows)]
         {
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
@@ -173,8 +171,12 @@ impl ApplicationHandler for App {
         theme::install(&ctx);
         let egui_state = egui_winit::State::new(ctx.clone(), ViewportId::ROOT, &*window, Some(window.scale_factor() as f32), window.theme(), Some(device.limits().max_texture_dimension_2d as usize));
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
-        self.live = Some(Live { window, surface, config, device, queue, format, ctx, egui_state, egui_renderer, studio, session: None, rescale: None, last_resize: Instant::now(), last: Instant::now(), atlas_seen: 0, cs_ar_seen: (0.0, 0.0), wheel: Wheel::default(), fps_count: 0, fps_since: Instant::now(), was_in_skin: false, resume_after_skin: false });
+        let blur = crate::blur::Blur::new(&device, format);
+        self.live = Some(Live { window, surface, config, device, queue, format, ctx, egui_state, egui_renderer, blur, studio, session: None, rescale: None, last_resize: Instant::now(), last: Instant::now(), atlas_seen: 0, cs_ar_seen: (0.0, 0.0), wheel: Wheel::default(), fps_count: 0, fps_since: Instant::now(), was_in_skin: false, resume_after_skin: false, fading: Vec::new() });
         el.set_control_flow(ControlFlow::Poll);
+        // shown only now that the slow GPU setup is done: the taskbar asks the window for its icon when it appears, and gives
+        // up (showing the generic program icon for good) when the window does not answer in time
+        self.live.as_ref().unwrap().window.set_visible(true);
         self.live.as_ref().unwrap().window.request_redraw();
     }
 
@@ -205,6 +207,27 @@ impl ApplicationHandler for App {
     }
 }
 
+/// Draws interface shapes onto `target` (each call is submitted on its own: the renderer's buffers are written again by the next).
+fn draw_ui(l: &mut Live, shapes: Vec<egui::epaint::ClippedShape>, ppp: f32, target: &wgpu::TextureView) {
+    let prims = l.ctx.tessellate(shapes, ppp);
+    let desc = egui_wgpu::ScreenDescriptor { size_in_pixels: [l.config.width, l.config.height], pixels_per_point: ppp };
+    let mut enc = l.device.create_command_encoder(&Default::default());
+    let extra = l.egui_renderer.update_buffers(&l.device, &l.queue, &mut enc, &prims, &desc);
+    {
+        let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("egui"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: target, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        let mut pass = pass.forget_lifetime();
+        l.egui_renderer.render(&mut pass, &prims, &desc);
+    }
+    l.queue.submit(extra.into_iter().chain(Some(enc.finish())));
+}
+
 impl App {
     fn frame(&mut self, el: &ActiveEventLoop) {
         let Some(l) = self.live.as_mut() else { return };
@@ -213,9 +236,16 @@ impl App {
         l.last = t0;
 
         // worker results
-        if let Some(p) = l.studio.drain() {
-            install_session(l, p);
+        if let Some(s) = l.studio.drain() {
+            install_session(l, s);
         }
+        // a map that was to replace this one failed to load: its music comes back
+        if !l.studio.loading {
+            if let Some(s) = &mut l.session {
+                s.cancel_fade();
+            }
+        }
+        l.fading.retain_mut(|f| f.tick());
         l.studio.pump_regen();
         if l.studio.atlas_gen != l.atlas_seen {
             l.atlas_seen = l.studio.atlas_gen;
@@ -234,7 +264,7 @@ impl App {
         }
 
         // the interface
-        // Ctrl + and Ctrl - make the interface bigger and smaller, Ctrl 0 goes back to automatic
+        // Ctrl + and Ctrl - make the interface bigger and smaller, Ctrl 0 goes back to 100%
         {
             let sf = l.window.scale_factor() as f32;
             let now = ui_scale(&l.window, l.studio.cfg.ui_scale) / sf;
@@ -242,7 +272,7 @@ impl App {
                 let m = egui::Modifiers::COMMAND;
                 (i.consume_key(m, egui::Key::Plus) || i.consume_key(m, egui::Key::Equals), i.consume_key(m, egui::Key::Minus), i.consume_key(m, egui::Key::Num0))
             });
-            let new = if up { Some(next_ui_size(now, true)) } else if down { Some(next_ui_size(now, false)) } else if reset { Some(0.0) } else { None };
+            let new = if up { Some(next_ui_size(now, true)) } else if down { Some(next_ui_size(now, false)) } else if reset { Some(1.0) } else { None };
             if let Some(v) = new {
                 l.studio.cfg.ui_scale = v;
                 l.studio.cfg.save();
@@ -252,8 +282,8 @@ impl App {
         l.studio.ui_now = ppp / l.window.scale_factor() as f32;
         l.ctx.set_pixels_per_point(ppp);
         let mut raw = l.egui_state.take_egui_input(&l.window);
-        // acceleration for the wheel over the scrollable panel on the left (not the sidebar, not a touchpad, and not for zooming)
-        let over_panel = l.ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| p.x >= 152.0 && p.x < PANEL_W && p.y > 56.0);
+        // acceleration for the wheel over the scrollable panel on the left and in the map browser (not the sidebar, not a touchpad, and not for zooming)
+        let over_panel = l.studio.maps.open || l.studio.cfg.panel_open && l.ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| p.x >= 152.0 && p.x < PANEL_W && p.y > 56.0);
         for ev in raw.events.iter_mut() {
             if let egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta, modifiers, .. } = ev {
                 if over_panel && !modifiers.any() && delta.y != 0.0 {
@@ -291,15 +321,7 @@ impl App {
                     if save_as && studio.skin_ed.current.is_some() {
                         studio.pick(crate::studio::PickKind::SkinEditSaveAs);
                     } else if save {
-                        if studio.skin_ed.page == crate::skin_editor::SkinPage::Ini && studio.skin_ed.dir.is_some() {
-                            crate::skin_editor::do_save_ini(studio);
-                        } else if studio.skin_ed.page == crate::skin_editor::SkinPage::Create && studio.skin_ed.dir.is_some() {
-                            crate::skin_editor::do_save_creator(studio);
-                        } else if studio.skin_ed.current.is_some() {
-                            crate::skin_editor::do_save(studio);
-                        } else if studio.skin_ed.ini.dirty && studio.skin_ed.dir.is_some() {
-                            crate::skin_editor::do_save_ini(studio);
-                        }
+                        crate::skin_editor::save_page(studio);
                     }
                 } else {
                     if save {
@@ -310,7 +332,7 @@ impl App {
                     } else if redo {
                         crate::motion::redo(studio);
                     }
-                    let (space, up, down, left, right) = ui.input_mut(|i| {
+                    let (space, up, down, left, right, f2) = ui.input_mut(|i| {
                         let none = egui::Modifiers::NONE;
                         (
                             i.consume_key(none, egui::Key::Space),
@@ -318,10 +340,15 @@ impl App {
                             i.consume_key(none, egui::Key::ArrowDown),
                             i.consume_key(none, egui::Key::ArrowLeft),
                             i.consume_key(none, egui::Key::ArrowRight),
+                            // F2 is "random" in osu!'s song select
+                            i.consume_key(none, egui::Key::F2),
                         )
                     });
                     if space {
                         out.toggle_play = true;
+                    }
+                    if f2 && !studio.loading {
+                        studio.new_map();
                     }
                     if up || down {
                         let v = (studio.cfg.volume + if up { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
@@ -361,6 +388,9 @@ impl App {
             if let Some(v) = out.cursor {
                 s.set_cursor_scale(v);
             }
+            if let Some(v) = out.cursor_visible {
+                s.set_cursor_visible(v);
+            }
             if let Some(v) = out.speed {
                 s.set_speed(v);
             }
@@ -381,7 +411,7 @@ impl App {
         let size_px = (l.config.width as f32, l.config.height as f32);
         let vp_px = out.viewport.map(|r| [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp]).unwrap_or([0.0, 0.0, size_px.0, size_px.1]);
         // what the view needs, from the window and the settings panel (the first frame has no layout yet)
-        let from_window = ((size_px.0 - PANEL_W * ppp) / 640.0).min((size_px.1 - (46.0 + 360.0) * ppp) / 480.0);
+        let from_window = ((size_px.0 - if l.studio.cfg.panel_open { PANEL_W * ppp } else { 0.0 }) / 640.0).min((size_px.1 - (46.0 + 360.0) * ppp) / 480.0);
         let from_layout = (vp_px[2] / 640.0).min(vp_px[3] / 480.0);
         let mut want_ss = (if from_layout.is_finite() && from_layout > 0.2 && from_layout < 8.0 { from_layout } else { from_window }).clamp(0.4, 4.0);
         // the skin editor has no gameplay view, so there is no size to follow: without this the whole window counted as the view and the
@@ -393,7 +423,13 @@ impl App {
         if l.studio.load_session && l.rescale.is_none() {
             // a skin change carries on from the moment being played
             l.studio.resume = l.session.as_ref().map(|s| (s.clock_ms, s.playing));
-            l.studio.start_session_load(want_ss);
+            let gpu = (l.device.clone(), l.queue.clone(), l.format, (l.config.width, l.config.height));
+            if l.studio.start_session_load(want_ss, gpu) {
+                // another map is coming: this one's music eases out while it loads
+                if let Some(s) = &mut l.session {
+                    s.fade_out();
+                }
+            }
         }
         // keep the skin sharp when the window is resized: rasterize again once the size has settled
         if let Some(s) = &l.session {
@@ -433,6 +469,18 @@ impl App {
             }
         };
         let view = frame.texture.create_view(&Default::default());
+        // the interface, split where a window over everything starts (ui.rs marks the place): what is under it is drawn into a
+        // texture of its own and shown blurred
+        let mut below = full.shapes;
+        let above = below.iter().position(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.rect == crate::ui::BLUR_MARK)).map(|i| {
+            let mut rest = below.split_off(i);
+            let amount = match rest.remove(0).shape {
+                egui::Shape::Rect(r) => r.fill.r() as f32 / 255.0,
+                _ => 1.0,
+            };
+            (rest, amount)
+        });
+        let scene_view = if above.is_some() { l.blur.target(&l.device, (l.config.width, l.config.height)) } else { view.clone() };
         // the skin editor has no gameplay: it is held (and silent) while that half of the application is open, and goes on when it is left
         let in_skin = l.studio.mode == crate::studio::Mode::Skin;
         if in_skin != l.was_in_skin {
@@ -459,13 +507,13 @@ impl App {
                 }
             }
             s.set_viewport(vp_px[0], vp_px[1], vp_px[2], vp_px[3]);
-            s.render(&view);
+            s.render(&scene_view);
         } else {
             // nothing loaded yet: just the background
             let mut enc = l.device.create_command_encoder(&Default::default());
             drop(enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store } })],
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &scene_view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color { r: 0.0, g: 0.0, b: 0.0, a: 1.0 }), store: wgpu::StoreOp::Store } })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
                 occlusion_query_set: None,
@@ -475,28 +523,16 @@ impl App {
         }
         // the interface on top
         // when egui wants nothing drawn soon (nothing is animating): how long it can wait
-        let prims = l.ctx.tessellate(full.shapes, full.pixels_per_point);
-        let desc = egui_wgpu::ScreenDescriptor { size_in_pixels: [l.config.width, l.config.height], pixels_per_point: full.pixels_per_point };
         for (id, deltas) in &full.textures_delta.set {
             for d in deltas.iter() {
                 l.egui_renderer.update_texture(&l.device, &l.queue, *id, d);
             }
         }
-        let mut enc = l.device.create_command_encoder(&Default::default());
-        let extra = l.egui_renderer.update_buffers(&l.device, &l.queue, &mut enc, &prims, &desc);
-        {
-            let pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("egui"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            let mut pass = pass.forget_lifetime();
-            l.egui_renderer.render(&mut pass, &prims, &desc);
+        draw_ui(l, below, full.pixels_per_point, &scene_view);
+        if let Some((above, amount)) = above {
+            l.blur.draw(&l.device, &l.queue, &view, amount);
+            draw_ui(l, above, full.pixels_per_point, &view);
         }
-        l.queue.submit(extra.into_iter().chain(Some(enc.finish())));
         for id in &full.textures_delta.free {
             l.egui_renderer.free_texture(id);
         }
@@ -531,9 +567,11 @@ impl App {
     }
 }
 
-fn install_session(l: &mut Live, p: Prepared) {
+fn install_session(l: &mut Live, s: Box<Session>) {
+    let mut s = *s;
+    // the window may have changed size while it was built
     let size = (l.config.width, l.config.height);
-    let mut s = Session::finish(p, l.device.clone(), l.queue.clone(), l.format, size);
+    s.resize(size);
     // the map the worker picked decides how the seamless line is spaced
     l.cs_ar_seen = (0.0, 0.0);
     s.set_follow(l.studio.atlas.clone());
@@ -544,7 +582,11 @@ fn install_session(l: &mut Live, p: Prepared) {
             s.set_playing(old.playing);
         }
     }
-    l.session = Some(s);
+    s.start();
+    // the old music eases out under the new one
+    if let Some(f) = l.session.replace(s).and_then(Session::into_fading) {
+        l.fading.push(f);
+    }
     l.studio.loading = false;
     l.studio.session_error.clear();
 }
@@ -587,8 +629,8 @@ mod scale_tests {
     fn the_interface_size_steps_up_and_down_through_the_list() {
         assert_eq!(next_ui_size(1.0, true), 1.1);
         assert_eq!(next_ui_size(1.0, false), 0.9);
-        assert_eq!(next_ui_size(1.37, true), 1.5, "from an in-between size (automatic) to the next one");
-        assert_eq!(next_ui_size(1.37, false), 1.25);
+        assert_eq!(next_ui_size(1.37, true), 1.4, "from an in-between size to the next one");
+        assert_eq!(next_ui_size(1.37, false), 1.3);
         assert_eq!(next_ui_size(2.0, true), 2.0);
         assert_eq!(next_ui_size(0.5, false), 0.5);
         assert_eq!(next_ui_size(0.7, false), 0.6);

@@ -62,7 +62,8 @@ fn index(dir: &Path, base: &Path, out: &mut HashMap<String, PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     for e in rd.flatten() {
         let p = e.path();
-        if p.is_dir() {
+        // (the entry's own type: asking the path would read the file system again for every file)
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
             index(&p, base, out);
         } else if let Ok(rel) = p.strip_prefix(base) {
             out.insert(rel.to_string_lossy().replace('\\', "/").to_lowercase(), p.clone());
@@ -264,8 +265,8 @@ impl Sheet {
             h: u32,
             px: Vec<u8>,
         }
-        let mut items: Vec<Item> = Vec::new();
         let mut ratios: Vec<f32> = Vec::new();
+        let mut jobs: Vec<(usize, &PathBuf, f32, f32)> = Vec::new();
         for (k, (_, frames, target)) in entries.iter().enumerate() {
             let src_ratio = frames.first().map(|f| f.1).unwrap_or(1.0);
             // never upscale: only shrink textures that are denser than the screen can show
@@ -274,10 +275,16 @@ impl Sheet {
                 _ => src_ratio,
             };
             ratios.push(ratio);
-            for (path, fr) in frames {
-                let Ok(sp) = engine::sources::load_png(path) else { continue };
+            jobs.extend(frames.iter().map(|(path, fr)| (k, path, *fr, ratio)));
+        }
+        // the pictures are read and shrunk on every core (this is most of the time a new map takes to load)
+        use rayon::prelude::*;
+        let items: Vec<Item> = jobs
+            .par_iter()
+            .filter_map(|&(k, path, fr, ratio)| {
+                let sp = engine::sources::load_png(path).ok()?;
                 let mut img = engine::img::Img { w: sp.w, h: sp.h, px: sp.px.iter().map(|p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]).collect() };
-                if ratio < *fr {
+                if ratio < fr {
                     let f = ratio / fr;
                     let (nw, nh) = (((sp.w as f32 * f).round() as usize).max(1), ((sp.h as f32 * f).round() as usize).max(1));
                     img = engine::img::resize_area(&img, nw, nh);
@@ -286,9 +293,9 @@ impl Sheet {
                 for p in &img.px {
                     px.extend_from_slice(&[(p[0] * 255.0 + 0.5) as u8, (p[1] * 255.0 + 0.5) as u8, (p[2] * 255.0 + 0.5) as u8, (p[3] * 255.0 + 0.5) as u8]);
                 }
-                items.push(Item { key: k, w: img.w as u32, h: img.h as u32, px });
-            }
-        }
+                Some(Item { key: k, w: img.w as u32, h: img.h as u32, px })
+            })
+            .collect();
         // tallest first for tidy shelves, but keep per-element frame order via the original index
         let mut order: Vec<usize> = (0..items.len()).collect();
         order.sort_by_key(|&i| std::cmp::Reverse(items[i].h));
@@ -343,7 +350,9 @@ pub fn gameplay_entries(skin: &Skin, object_scale: f32, ss: f32) -> Vec<(String,
         let frames = if custom_ball { skin.own_frames(n, "-") } else { skin.frames(n, "-") };
         add(n, frames.into_iter().take(1).collect(), obj);
     }
-    add("approachcircle", skin.frames("approachcircle", "-").into_iter().take(1).collect(), Some(object_scale * ss * 2.0));
+    // the approach circle closes in from 4 times the circle's size (lazer: ApproachCircle.ScaleTo(4) then to 1 over the preempt), so
+    // it keeps what it needs at its largest; any less and it is blurry while it is big
+    add("approachcircle", skin.frames("approachcircle", "-").into_iter().take(1).collect(), Some(object_scale * ss * 4.0));
     for n in ["cursor", "cursortrail"] {
         add(n, skin.frames(n, "-").into_iter().take(1).collect(), one);
     }
@@ -374,7 +383,7 @@ pub fn hitcircle_overlap(skin: &Skin) -> f32 {
 
 /// lazer falls back to a plain approach ring (128 units across) when the skin has none.
 pub fn add_default_approach(sheet: &mut Sheet, object_scale: f32, ss: f32) {
-    crate::argon::add_approach_ring(sheet, "approachcircle", object_scale * ss * 2.0);
+    crate::argon::add_approach_ring(sheet, "approachcircle", object_scale * ss * 4.0);
 }
 
 /// Fill in procedural default osu! sprites for any standard gameplay elements missing from a legacy skin

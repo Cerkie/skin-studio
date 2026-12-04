@@ -174,8 +174,9 @@ impl Path {
         if n < 2 {
             return (self.pts[0], [1.0, 0.0]);
         }
-        let d = d.clamp(0.0, self.length());
-        let i = match self.dist.binary_search_by(|v| v.partial_cmp(&d).unwrap()) {
+        // a NaN distance (a slider no map should have) is the start, never a panic
+        let d = if d.is_nan() { 0.0 } else { d.clamp(0.0, self.length()) };
+        let i = match self.dist.binary_search_by(|v| v.total_cmp(&d)) {
             Ok(i) => i.min(n - 2),
             Err(i) => i.clamp(1, n - 1) - 1,
         };
