@@ -573,6 +573,11 @@ impl Session {
                 return;
             }
         }
+        self.upload_sheet();
+    }
+
+    /// The skin sheet with the follow points, uploaded whole (after the skin part changed).
+    fn upload_sheet(&mut self) {
         let (sheet, ff) = with_follow(&self.base, &self.skin, self.follow.as_deref());
         let sheet = Arc::new(sheet);
         self.renderer.set_sheet(&sheet.rgba, (sheet.w, sheet.h));
@@ -598,8 +603,9 @@ impl Session {
     pub fn apply_base(&mut self, base: Sheet, ss: f32) {
         self.base = base;
         self.built_ss = ss;
-        let f = self.follow.clone();
-        self.set_follow(f);
+        // the whole sheet: the fast path of `set_follow` only writes the follow-point rows, so after a resize to a smaller sheet it
+        // would put them over the old skin pictures (a spinner then showed follow points turning with it)
+        self.upload_sheet();
     }
 
     pub fn resize(&mut self, size: (u32, u32)) {
@@ -730,11 +736,7 @@ impl Session {
         self.map = Arc::new(mod_map);
         if matches!(self.skin.style, game::skin::Style::Argon { .. }) && (new_cs - old_cs).abs() > 1e-4 {
             self.base = base_sheet(&self.skin, &self.map, self.built_ss);
-            let (sheet, ff) = with_follow(&self.base, &self.skin, self.follow.as_deref());
-            let sheet = Arc::new(sheet);
-            self.renderer.set_sheet(&sheet.rgba, (sheet.w, sheet.h));
-            self.scene.sheet = sheet;
-            self.scene.follow = ff;
+            self.upload_sheet();
         }
         let mut scene = Scene::new(self.map.clone(), self.skin.clone(), self.scene.sheet.clone(), self.scene.follow.take());
         scene.cursor_scale = self.scene.cursor_scale;

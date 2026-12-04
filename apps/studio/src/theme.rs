@@ -185,6 +185,12 @@ pub fn icon_glyph(p: &egui::Painter, c: Pos2, which: usize, col: Color32) {
             p.line_segment([v(0.0, -8.0), v(0.0, 3.0)], s);
             p.add(Shape::line(vec![v(-4.0, -1.0), v(0.0, 3.5), v(4.0, -1.0)], s));
         }
+        // search: a magnifier
+        10 => {
+            let m = v(-2.0, -2.0);
+            p.circle_stroke(m, 6.5, s);
+            p.line_segment([m + Vec2::new(4.8, 4.8), m + Vec2::new(9.5, 9.5)], s);
+        }
         // export / output: a tray with an arrow up
         _ => {
             p.add(Shape::line(vec![v(-8.0, 2.0), v(-8.0, 8.0), v(8.0, 8.0), v(8.0, 2.0)], s));

@@ -92,18 +92,33 @@ fn fmt_speed(v: f32) -> String {
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
 
-/// A compact slider with a value bubble while it is dragged. Returns true when `f` (0..1) changed.
+/// Where the pointer is on a bar it holds, from the moment it is pressed (egui's `dragged` only starts after the pointer has moved
+/// a few points, which made the bars feel sticky and jump once they let go of the spot); only on the press and when it moves, so a
+/// held still bar does not keep seeking.
+fn held_x(ui: &Ui, resp: &egui::Response) -> Option<f32> {
+    if !resp.is_pointer_button_down_on() {
+        return None;
+    }
+    let fresh = ui.input(|i| i.pointer.any_pressed() || i.pointer.delta() != Vec2::ZERO);
+    fresh.then(|| resp.interact_pointer_pos().map(|p| p.x)).flatten()
+}
+
+/// The fraction of a bar (inset by 6 points at each end, as `mini_track` draws it) at `x`.
+fn bar_frac(bar: Rect, x: f32) -> f32 {
+    ((x - bar.left() - 6.0) / (bar.width() - 12.0).max(1.0)).clamp(0.0, 1.0)
+}
+
+/// A compact slider with a value bubble while it is held. Returns true when `f` (0..1) changed.
 fn mini_slider(ui: &mut Ui, id: &str, area: Rect, f: &mut f32, tip: impl Fn(f32) -> String) -> bool {
     let resp = ui.interact(area, ui.scope_id().with(id), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
     let mut changed = false;
-    if resp.dragged() || resp.clicked() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            *f = ((p.x - area.left() - 6.0) / (area.width() - 12.0).max(1.0)).clamp(0.0, 1.0);
-            changed = true;
-        }
+    if let Some(x) = held_x(ui, &resp) {
+        *f = bar_frac(area, x);
+        changed = true;
     }
-    let x = th::mini_track(ui, id, area, *f, resp.hovered() || resp.dragged(), 0.06);
-    if resp.dragged() {
+    let held = resp.is_pointer_button_down_on();
+    let x = th::mini_track(ui, id, area, *f, resp.hovered() || held, 0.06);
+    if held {
         bubble(ui, Pos2::new(x, area.top() - 2.0), &tip(*f));
     }
     changed
@@ -261,20 +276,35 @@ pub fn draw(root: &mut Ui, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
                     st.search.clear();
                 }
             }
-        });
-        // the search box only while it is used (a button at the top right otherwise)
-        let searching = st.search_open || !st.search.trim().is_empty();
-        let full_body = body;
-        let body = if searching {
-            let search_rect = Rect::from_min_size(body.min, Vec2::new(body.width(), 56.0));
-            let resp = th::search_box(ui, search_rect, &mut st.search);
-            if st.search_focus {
-                resp.request_focus();
-                st.search_focus = false;
-            } else if !resp.has_focus() && st.search.trim().is_empty() {
-                st.search_open = false;
+            // the settings search sits with the tabs; its box opens over the settings while it is used (and closes once it is
+            // empty and left)
+            ui.add_space(8.0);
+            if th::sidebar_item(ui, "Search", 10, !st.search.trim().is_empty()).clicked() {
+                st.search_open = true;
+                st.search_focus = true;
             }
-            Rect::from_min_max(Pos2::new(body.left(), body.top() + 56.0), body.max)
+        });
+        let searching = st.search_open || !st.search.trim().is_empty();
+        // the box slides down from the top of the settings (and back up), pushing them down as it comes
+        let shown = th::ease(ui, ui.scope_id().with("search-shown"), searching);
+        let body = if shown > 0.001 {
+            let h = 56.0 * shown;
+            let search_rect = Rect::from_min_size(Pos2::new(body.left(), body.top() - 56.0 + h), Vec2::new(body.width(), 56.0));
+            let clip = Rect::from_min_max(body.min, Pos2::new(body.right(), body.top() + h));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(search_rect), |ui| {
+                ui.set_clip_rect(clip.intersect(ui.clip_rect()));
+                ui.multiply_opacity(shown);
+                let resp = th::search_box(ui, search_rect, &mut st.search);
+                if !searching {
+                    resp.surrender_focus();
+                } else if st.search_focus {
+                    resp.request_focus();
+                    st.search_focus = false;
+                } else if !resp.has_focus() && st.search.trim().is_empty() {
+                    st.search_open = false;
+                }
+            });
+            Rect::from_min_max(Pos2::new(body.left(), body.top() + h), body.max)
         } else {
             body
         };
@@ -304,22 +334,6 @@ pub fn draw(root: &mut Ui, st: &mut Studio, sv: &SessionView, out: &mut UiOut) {
                 ui.add_space(40.0);
             });
         });
-        if !searching {
-            let r = Rect::from_center_size(Pos2::new(full_body.right() - 32.0, full_body.top() + 30.0), Vec2::splat(36.0));
-            let resp = ui.interact(r, ui.scope_id().with("panel-search"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Search the settings");
-            let h = th::ease(ui, resp.id.with("h"), resp.hovered());
-            if h > 0.01 {
-                ui.painter().rect_filled(r, CornerRadius::same(6), Color32::from_white_alpha((h * 24.0) as u8));
-            }
-            let col = th::lerp_c(LIGHT1, CONTENT1, h);
-            let mc = r.center() + Vec2::new(-2.0, -2.0);
-            ui.painter().circle_stroke(mc, 6.5, Stroke::new(2.0, col));
-            ui.painter().line_segment([mc + Vec2::new(4.8, 4.8), mc + Vec2::new(9.5, 9.5)], Stroke::new(2.2, col));
-            if resp.clicked() {
-                st.search_open = true;
-                st.search_focus = true;
-            }
-        }
     });
     crate::maps::window(root, st);
     crate::export::window(root, st);
@@ -486,8 +500,8 @@ fn gameplay_mods_chip(ui: &mut Ui, view: Rect, st: &mut Studio, out: &mut UiOut)
         }
         // a map's own skin pictures are never drawn; its colors (combo colors, slider border and body) and its hitsounds are a choice
         let (mut colors, mut sounds) = (st.cfg.map_colors, st.cfg.map_hitsounds);
-        let c1 = th::tipped(ui, "Its combo colors, slider border and slider body. Off: the skin's own.", |ui| th::switch_row(ui, "map_colors", "Map's own colors", &mut colors));
-        let c2 = th::tipped(ui, "The hitsound files in the map's folder. Off: the skin's.", |ui| th::switch_row(ui, "map_hitsounds", "Map's own hitsounds", &mut sounds));
+        let c1 = th::tipped(ui, "The map's combo colors, slider border and slider body. Off: the skin's own.", |ui| th::switch_row(ui, "map_colors", "Map colors", &mut colors));
+        let c2 = th::tipped(ui, "The hitsound files in the map's folder. Off: the skin's.", |ui| th::switch_row(ui, "map_hitsounds", "Map hitsound samples", &mut sounds));
         if c1 || c2 {
             st.cfg.map_colors = colors;
             st.cfg.map_hitsounds = sounds;
@@ -496,7 +510,7 @@ fn gameplay_mods_chip(ui: &mut Ui, view: Rect, st: &mut Studio, out: &mut UiOut)
             st.reroll_map = false;
         }
         let mut vols = st.cfg.map_hit_volumes;
-        if th::tipped(ui, "The volumes the map sets for its hitsounds, part by part. Off: every hitsound at full volume.", |ui| th::switch_row(ui, "map_hit_volumes", "Map's own hitsound volumes", &mut vols)) {
+        if th::tipped(ui, "The volumes the map sets for its hitsounds, part by part. Off: every hitsound at full volume.", |ui| th::switch_row(ui, "map_hit_volumes", "Map volumes", &mut vols)) {
             st.cfg.map_hit_volumes = vols;
             st.cfg.save();
             out.mix = Some(st.mix());
@@ -906,18 +920,19 @@ fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView, out: &mut 
         out.volume = Some(st.effective_volume());
     }
     let vresp = ui.interact(vol, ui.scope_id().with("vol"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    if vresp.dragged() || vresp.clicked() {
-        if let Some(p) = vresp.interact_pointer_pos() {
-            let v = ((p.x - vol.left() - 6.0) / (vol.width() - 12.0).max(1.0)).clamp(0.0, 1.0);
-            st.cfg.volume = v;
-            st.cfg.muted = v <= 0.0;
-            st.cfg.save();
-            out.volume = Some(st.effective_volume());
-        }
+    let vheld = vresp.is_pointer_button_down_on();
+    if let Some(x) = held_x(ui, &vresp) {
+        let v = bar_frac(vol, x);
+        st.cfg.volume = v;
+        st.cfg.muted = v <= 0.0;
+        out.volume = Some(st.effective_volume());
+    }
+    if vresp.drag_stopped() || vresp.clicked() {
+        st.cfg.save();
     }
     let shown = if st.cfg.muted { 0.0 } else { st.cfg.volume };
-    let vx = th::mini_track(ui, "vol", vol, shown, vresp.hovered() || vresp.dragged(), 0.06);
-    if vresp.dragged() {
+    let vx = th::mini_track(ui, "vol", vol, shown, vresp.hovered() || vheld, 0.06);
+    if vheld {
         bubble(ui, Pos2::new(vx, vol.top() - 6.0), &format!("{:.0}%", shown * 100.0));
     }
     let bar = Rect::from_min_max(Pos2::new(sp.right() + 22.0, r.center().y - 14.0), Pos2::new(mute.left() - 22.0, r.center().y + 14.0));
@@ -926,20 +941,19 @@ fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView, out: &mut 
         return;
     }
     let resp = ui.interact(bar, ui.scope_id().with("seek"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let held = resp.is_pointer_button_down_on();
     let f = if sv.end > sv.start { ((sv.clock - sv.start) / (sv.end - sv.start)).clamp(0.0, 1.0) } else { 0.0 };
     // (a long bar: the fill reaches the end over its last 2 %, about as many pixels as the settings sliders' 6 %)
-    th::mini_track(ui, "seek", bar, f, resp.hovered() || resp.dragged(), 0.02);
-    if resp.hovered() || resp.dragged() {
+    th::mini_track(ui, "seek", bar, f, resp.hovered() || held, 0.02);
+    if resp.hovered() || held {
         if let Some(p) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.hover_pos())) {
-            let hf = ((p.x - bar.left() - 6.0) / (bar.width() - 12.0).max(1.0)).clamp(0.0, 1.0);
+            let hf = bar_frac(bar, p.x);
             let hx = bar.left() + 6.0 + (bar.width() - 12.0).max(1.0) * hf;
             bubble(ui, Pos2::new(hx, bar.top() - 4.0), &fmt_time((sv.end - sv.start) * hf));
         }
     }
-    if resp.dragged() || resp.clicked() {
-        if let Some(p) = resp.interact_pointer_pos() {
-            out.seek = Some(((p.x - bar.left() - 6.0) / (bar.width() - 12.0).max(1.0)).clamp(0.0, 1.0));
-        }
+    if let Some(x) = held_x(ui, &resp) {
+        out.seek = Some(bar_frac(bar, x));
     }
 }
 
@@ -1093,15 +1107,13 @@ pub(crate) fn anim_card(ctx: &egui::Context, ui: &mut Ui, st: &mut Studio, origi
     // a scrub bar over the frames of the animation
     let bar = Rect::from_min_size(Pos2::new(card.left() + 12.0, card.bottom() - 82.0), Vec2::new(w - 24.0, 24.0));
     let sresp = ui.interact(bar, ui.scope_id().with("animseek"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::PointingHand);
-    st.anim_scrub = sresp.dragged();
-    if sresp.dragged() || sresp.clicked() {
-        if let Some(p) = sresp.interact_pointer_pos() {
-            let f = ((p.x - bar.left() - 6.0) / (bar.width() - 12.0).max(1.0)).clamp(0.0, 0.999);
-            st.anim_pos = f * loop_ms;
-        }
+    let sheld = sresp.is_pointer_button_down_on();
+    st.anim_scrub = sheld;
+    if let Some(x) = held_x(ui, &sresp) {
+        st.anim_pos = bar_frac(bar, x).min(0.999) * loop_ms;
     }
-    th::mini_track(ui, "animseek", bar, st.anim_pos / loop_ms, sresp.hovered() || sresp.dragged(), 0.06);
-    if sresp.dragged() {
+    th::mini_track(ui, "animseek", bar, st.anim_pos / loop_ms, sresp.hovered() || sheld, 0.06);
+    if sheld {
         let fx = bar.left() + 6.0 + (bar.width() - 12.0).max(1.0) * (st.anim_pos / loop_ms).clamp(0.0, 1.0);
         bubble(ui, Pos2::new(fx, bar.top() - 4.0), &format!("{} ms", st.anim_pos.round() as i32));
     }

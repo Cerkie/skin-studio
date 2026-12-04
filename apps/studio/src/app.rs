@@ -81,6 +81,9 @@ impl App {
     }
 }
 
+/// When the app started, for the times in the slow-frame log.
+static APP_START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
 fn wait_for_refresh() {
     #[cfg(windows)]
     unsafe {
@@ -239,6 +242,7 @@ impl App {
         if let Some(s) = l.studio.drain() {
             install_session(l, s);
         }
+        let t_drain = t0.elapsed();
         // a map that was to replace this one failed to load: its music comes back
         if !l.studio.loading {
             if let Some(s) = &mut l.session {
@@ -247,6 +251,7 @@ impl App {
         }
         l.fading.retain_mut(|f| f.tick());
         l.studio.pump_regen();
+        let t_regen = t0.elapsed();
         if l.studio.atlas_gen != l.atlas_seen {
             l.atlas_seen = l.studio.atlas_gen;
             if let Some(s) = &mut l.session {
@@ -262,6 +267,7 @@ impl App {
                 l.rescale = None;
             }
         }
+        let t_sheet = t0.elapsed();
 
         // the interface
         // Ctrl + and Ctrl - make the interface bigger and smaller, Ctrl 0 goes back to 100%
@@ -545,13 +551,16 @@ impl App {
         let t_present = t0.elapsed();
         let _ = l.format;
         wait_for_refresh();
-        if t0.elapsed() > Duration::from_millis(40) {
+        // (STUDIO_SLOW_MS lowers the limit, to catch the smaller hitches of a single missed refresh)
+        static SLOW_MS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| std::env::var("STUDIO_SLOW_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(40));
+        let slow_ms = *SLOW_MS;
+        if t0.elapsed() > Duration::from_millis(slow_ms) {
             // a frame that took long: where the time went, for finding out why (written next to the settings)
             if let Some(dir) = std::env::var_os("APPDATA") {
                 use std::io::Write;
                 let ms = |d: Duration| d.as_secs_f64() * 1000.0;
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("skin-studio").join("slow-frames.log")) {
-                    let _ = writeln!(f, "skin={} total {:.0} ms: prepare {:.0}, ui {:.0}, tessellate/etc {:.0}, render {:.0}, present {:.0}, display wait {:.0}", in_skin, ms(t0.elapsed()), ms(t_prep), ms(t_ui - t_prep), ms(t_render - t_ui), ms(t_render.saturating_sub(t_a)), ms(t_present - t_render), ms(t0.elapsed() - t_present));
+                    let _ = writeln!(f, "at {:.1} s, skin={} total {:.0} ms: prepare {:.0} (new map {:.0}, regen {:.0}, sheet {:.0}), ui {:.0}, tessellate/etc {:.0}, render {:.0}, present {:.0}, display wait {:.0}", APP_START.elapsed().as_secs_f64(), in_skin, ms(t0.elapsed()), ms(t_prep), ms(t_drain), ms(t_regen - t_drain), ms(t_sheet - t_regen), ms(t_ui - t_prep), ms(t_render - t_ui), ms(t_render.saturating_sub(t_a)), ms(t_present - t_render), ms(t0.elapsed() - t_present));
                 }
             }
         }
@@ -595,6 +604,7 @@ fn install_session(l: &mut Live, s: Box<Session>) {
 }
 
 pub fn run() {
+    std::sync::LazyLock::force(&APP_START);
     let mut builder = EventLoop::builder();
     #[cfg(windows)]
     {

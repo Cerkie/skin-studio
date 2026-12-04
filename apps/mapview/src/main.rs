@@ -114,12 +114,14 @@ async fn run() {
         slice.map_async(wgpu::MapMode::Read, |_| {});
         device.poll(wgpu::PollType::wait_indefinitely()).ok();
         let bytes = slice.get_mapped_range().expect("range").to_vec();
+        // (the draw, the copy and the read back, waited for: roughly what the frame costs the GPU)
+        let gpu = t0.elapsed() - build;
         let name = format!("{out}_{i}.png");
         let file = std::fs::File::create(&name).unwrap();
         let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w, h);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         enc.write_header().unwrap().write_image_data(&bytes).unwrap();
-        println!("t={t} ms: {} sprites, {} sliders, scene {:?} -> {name}", frame.sprites.len(), frame.sliders.len(), build);
+        println!("t={t} ms: {} sprites, {} sliders, scene {:?}, gpu {:?} -> {name}", frame.sprites.len(), frame.sliders.len(), build, gpu);
     }
 }

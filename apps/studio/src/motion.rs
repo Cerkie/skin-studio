@@ -311,13 +311,12 @@ pub fn dock(root: &mut Ui, st: &mut Studio) {
         egui::Panel::bottom("motion_dock_folded").exact_size(40.0).frame(egui::Frame::new().fill(BACKGROUND5).inner_margin(egui::Margin::ZERO)).show(root, |ui| {
             let full = ui.max_rect();
             ui.painter().line_segment([full.left_top(), full.right_top()], Stroke::new(1.0, Color32::from_white_alpha(14)));
-            ui.painter().text(Pos2::new(full.left() + 16.0, full.center().y), Align2::LEFT_CENTER, "Motion", FontId::new(17.0, crate::theme::bold()), CONTENT1);
-            crate::tour::help_button(ui, Rect::from_center_size(Pos2::new(full.left() + 90.0, full.center().y), Vec2::splat(20.0)), st, crate::tour::Which::Motion, "How the Motion editor works (a short tour)");
+            let after = title_and_help(ui, st, full);
             let sub_font = font(12.5);
-            let sub_w = (full.right() - 56.0 - (full.left() + 112.0)).max(0.0);
+            let sub_w = (full.right() - 56.0 - after).max(0.0);
             if sub_w > 40.0 {
                 let sub = crate::theme::fit_text(ui.painter(), "open it to fine-tune the animation with keyframes and curves", &sub_font, sub_w);
-                ui.painter().text(Pos2::new(full.left() + 112.0, full.center().y), Align2::LEFT_CENTER, sub, sub_font, LIGHT3);
+                ui.painter().text(Pos2::new(after, full.center().y), Align2::LEFT_CENTER, sub, sub_font, LIGHT3);
             }
             if fold_button(ui, Rect::from_center_size(Pos2::new(full.right() - 28.0, full.center().y), Vec2::new(34.0, 28.0)), false) && !too_short {
                 st.motion.open = true;
@@ -782,11 +781,24 @@ fn pill_resp(ui: &mut Ui, r: Rect, label: &str, on: bool, tip: &str) -> egui::Re
     crate::theme::pill_resp(ui, r, label, label, on, true, tip)
 }
 
-fn header(ui: &mut Ui, st: &mut Studio, head: Rect, total: f32, view: (f32, f32)) {
-    let p = ui.painter().clone();
-    p.text(Pos2::new(head.left() + 16.0, head.center().y), Align2::LEFT_CENTER, "Motion", FontId::new(17.0, crate::theme::bold()), CONTENT1);
-    crate::tour::help_button(ui, Rect::from_center_size(Pos2::new(head.left() + 90.0, head.center().y), Vec2::splat(20.0)), st, crate::tour::Which::Motion, "How the Motion editor works (a short tour)");
+/// The space between the title, its "?" and what comes after them: a little more than between the buttons, so the three read as
+/// one evenly spaced row.
+const TITLE_GAP: f32 = 10.0;
 
+/// "Motion" and its tour button at the left of `bar`; returns where the next thing may start.
+fn title_and_help(ui: &mut Ui, st: &mut Studio, bar: Rect) -> f32 {
+    let font = FontId::new(17.0, crate::theme::bold());
+    let w = ui.painter().layout_no_wrap("Motion".into(), font.clone(), CONTENT1).size().x;
+    ui.painter().text(Pos2::new(bar.left() + 16.0, bar.center().y), Align2::LEFT_CENTER, "Motion", font, CONTENT1);
+    let help = Rect::from_min_size(Pos2::new(bar.left() + 16.0 + w + TITLE_GAP, bar.center().y - 10.0), Vec2::splat(20.0));
+    crate::tour::help_button(ui, help, st, crate::tour::Which::Motion, "How the Motion editor works (a short tour)");
+    help.right() + TITLE_GAP
+}
+
+fn header(ui: &mut Ui, st: &mut Studio, head: Rect, total: f32, view: (f32, f32)) {
+    let after = title_and_help(ui, st, head);
+
+    let p = ui.painter().clone();
     // on the right: the fold arrow, and the current time (type a number to move the playhead there)
     if fold_button(ui, Rect::from_center_size(Pos2::new(head.right() - 24.0, head.center().y), Vec2::new(34.0, 28.0)), true) {
         st.motion.open = false;
@@ -798,7 +810,7 @@ fn header(ui: &mut Ui, st: &mut Studio, head: Rect, total: f32, view: (f32, f32)
     time_field(ui, st, Rect::from_min_size(Pos2::new(time_left, head.top() + 6.0), Vec2::new(time_w, 28.0)), total);
 
     // the buttons, left to right: those that fit, and the rest in a "..." menu at the end (so that nothing is lost when the window is narrow)
-    let mut x = head.left() + 104.0;
+    let mut x = after;
     let limit = time_left - 8.0;
     // (label, width, how long it stays out of the menu: the larger, the sooner it goes into it)
     let snap_label = if st.motion.snap_ms > 0.0 { format!("Snap: {} ms", nice(st.motion.snap_ms)) } else { "Snap: off".to_string() };

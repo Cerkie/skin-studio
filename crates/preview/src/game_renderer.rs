@@ -472,8 +472,16 @@ impl GameRenderer {
                         }
                         let last = s.to.min(g.caps.len() - 1);
                         let first = s.from.min(last);
-                        let v0 = self.base[s.geom] + g.caps[first].start;
-                        let v1 = self.base[s.geom] + g.caps[last].end;
+                        // a body drawn from its start or to its end can use the copy without the repeated parts
+                        let caps = if first == 0 && !g.caps_first.is_empty() {
+                            &g.caps_first
+                        } else if last == g.caps.len() - 1 && !g.caps_last.is_empty() {
+                            &g.caps_last
+                        } else {
+                            &g.caps
+                        };
+                        let v0 = self.base[s.geom] + caps[first].start;
+                        let v1 = self.base[s.geom] + caps[last].end;
                         pass.set_vertex_buffer(0, self.verts.slice(..));
                         pass.set_vertex_buffer(1, self.slider_insts.slice(..));
                         pass.set_stencil_reference(*si as u32 % 255 + 1);

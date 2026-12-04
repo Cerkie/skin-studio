@@ -89,10 +89,20 @@ pub struct SliderGeom {
     pub quads: Vec<Range<u32>>,
     /// Per path point: vertex range of its round cap (empty for the extra points on straight stretches).
     pub caps: Vec<Range<u32>>,
-    /// Per path point: how far along the path it is (0 to 1, by length), so trimming follows the ball exactly.
+    /// The same ranges into a copy without the caps and strips that repeat an earlier one (`caps_first`) or a later one
+    /// (`caps_last`); empty when that saves little. A body shown from its start (snaking in, or out from the far end) only
+    /// needs the first of each, one shown to its end (snaking out from the start) only the last, so either draws the same
+    /// body with far less overdraw. (A path that runs over itself thousands of times, as some Aspire maps do, otherwise
+    /// fills the same pixels thousands of times a frame.)
+    pub caps_first: Vec<Range<u32>>,
+    pub caps_last: Vec<Range<u32>>,
+    /// Per kept path point: how far along the slider's path it is (0 to 1, by the path's own distances, the ones the ball moves
+    /// by), so the trimmed and growing ends stay on the ball.
     pub cum: Vec<f32>,
-    /// The path points, as placed in the view.
+    /// The kept path points, as placed in the view.
     pub pts: Vec<P>,
+    /// What is added to a point of the slider's path to place it in the view.
+    pub origin: P,
     /// Per segment: its unit normal. Every segment of a straight stretch shares one, so the strips meet edge to edge with
     /// identical vertices (no cracks between them).
     pub norms: Vec<P>,
@@ -128,71 +138,100 @@ impl SliderGeom {
         }
     }
 
-    /// The last path point at or before `f` (0 to 1 along the path) and the exact point at `f`.
-    pub fn point_at(&self, f: f32) -> (usize, P) {
+    /// The last kept point at or before `f` (0 to 1 along the path) and the exact point of the path there, found on the slider's
+    /// own path the way the ball is (`len` is the slider's length), so the end of the body is where the ball is.
+    pub fn point_at(&self, path: &crate::path::Path, len: f32, f: f32) -> (usize, P) {
         let n = self.pts.len();
         let i = self.cum.partition_point(|&c| c <= f).saturating_sub(1).min(n.saturating_sub(1));
-        if i + 1 >= n {
-            return (i, self.pts[n - 1]);
-        }
-        let (c0, c1) = (self.cum[i], self.cum[i + 1]);
-        let u = if c1 > c0 { ((f - c0) / (c1 - c0)).clamp(0.0, 1.0) } else { 0.0 };
-        (i, [self.pts[i][0] + (self.pts[i + 1][0] - self.pts[i][0]) * u, self.pts[i][1] + (self.pts[i + 1][1] - self.pts[i][1]) * u])
+        let p = path.at(f * len).0;
+        (i, [p[0] + self.origin[0], p[1] + self.origin[1]])
     }
 }
 
-fn build_geom(pts: &[P], origin: P, radius: f32) -> SliderGeom {
+fn build_geom(path: &crate::path::Path, origin: P, radius: f32) -> SliderGeom {
     // a slider of one point (no length, no control points) is a body of one point
-    let one = [pts[0], pts[0]];
-    let pts = if pts.len() < 2 { &one[..] } else { pts };
-    // thin out nearly collinear dense points so long sliders stay cheap
-    let mut orig: Vec<P> = vec![pts[0]];
-    for p in &pts[1..pts.len() - 1] {
-        let l = orig.last().unwrap();
-        if (p[0] - l[0]).hypot(p[1] - l[1]) >= 1.5 {
-            orig.push(*p);
-        }
-    }
-    orig.push(*pts.last().unwrap());
-    let mut keep: Vec<(P, bool)> = vec![(orig[0], true)];
-    let mut norms: Vec<P> = Vec::new();
-    for w2 in orig.windows(2) {
-        let (dx, dy) = (w2[1][0] - w2[0][0], w2[1][1] - w2[0][1]);
-        let l = dx.hypot(dy);
-        let normal = if l > 1e-6 { [-dy / l, dx / l] } else { [0.0, 1.0] };
-        // One strip per straight stretch, as in the game: the exact ends of a growing or shrinking body are drawn separately,
-        // so no extra points (and no seams between many small strips) are needed.
-        let n = 1usize;
-        for k in 1..=n {
-            let u = k as f32 / n as f32;
-            keep.push(([w2[0][0] + dx * u, w2[0][1] + dy * u], k == n));
-            norms.push(normal);
-        }
-    }
-    let mut cum = vec![0.0f32];
-    for w2 in keep.windows(2) {
-        cum.push(cum.last().unwrap() + (w2[1].0[0] - w2[0].0[0]).hypot(w2[1].0[1] - w2[0].0[1]));
-    }
-    let total = cum.last().copied().unwrap_or(1.0).max(1e-6);
-    for c in cum.iter_mut() {
-        *c /= total;
-    }
+    // Every point of the path goes into the mesh. (Leaving points out, by their spacing or by how far they are off a straight
+    // line, moved the drawn border by up to a tenth of a pixel or, on paths that zig-zag in short steps, lost turns and length.)
+    let (orig, dist) = if path.pts.len() < 2 { (vec![path.pts[0], path.pts[0]], vec![0.0, 0.0]) } else { (path.pts.clone(), path.dist.clone()) };
+    // one strip per straight stretch, as in the game: the exact ends of a growing or shrinking body are drawn separately, so no
+    // extra points (and no seams between many small strips) are needed
+    let keep: Vec<(P, bool)> = orig.iter().map(|p| (*p, true)).collect();
+    let norms: Vec<P> = orig
+        .windows(2)
+        .map(|w2| {
+            let (dx, dy) = (w2[1][0] - w2[0][0], w2[1][1] - w2[0][1]);
+            let l = dx.hypot(dy);
+            if l > 1e-6 { [-dy / l, dx / l] } else { [0.0, 1.0] }
+        })
+        .collect();
+    // where each point is along the path, by the path's own distances (what the ball goes by)
+    let total = dist.last().copied().unwrap_or(1.0).max(1e-6);
+    let cum: Vec<f32> = dist.iter().map(|d| d / total).collect();
     let w = |p: P| [p[0] + origin[0], p[1] + origin[1]];
     let placed: Vec<P> = keep.iter().map(|(p, _)| w(*p)).collect();
-    let mut g = SliderGeom { verts: vec![], quads: vec![], caps: vec![], cum, pts: placed.clone(), norms: norms.clone(), radius };
-    for (i, (_, is_orig)) in keep.iter().enumerate() {
-        let s = g.verts.len() as u32;
-        if *is_orig {
-            SliderGeom::cap_verts(placed[i], radius, &mut g.verts);
-        }
-        g.caps.push(s..g.verts.len() as u32);
-        if i + 1 < keep.len() {
-            let s = g.verts.len() as u32;
-            SliderGeom::quad_verts(placed[i], placed[i + 1], norms[i], radius, &mut g.verts);
-            g.quads.push(s..g.verts.len() as u32);
+    let mut g = SliderGeom { verts: vec![], quads: vec![], caps: vec![], caps_first: vec![], caps_last: vec![], cum, pts: placed.clone(), origin, norms: norms.clone(), radius };
+    let all = vec![true; keep.len()];
+    g.caps = emit_body(&mut g, &placed, &keep, &all, &all, true);
+    // (the copies only pay off for long paths)
+    if keep.len() > 64 {
+        let full = g.verts.len();
+        for first in [true, false] {
+            let (cap_on, quad_on) = unrepeated(&placed, first);
+            if cap_on.iter().chain(&quad_on).filter(|k| !**k).count() * 4 < keep.len() * 2 {
+                continue;
+            }
+            let before = g.verts.len();
+            let ranges = emit_body(&mut g, &placed, &keep, &cap_on, &quad_on, false);
+            if (g.verts.len() - before) * 4 < full * 3 {
+                if first { g.caps_first = ranges } else { g.caps_last = ranges }
+            } else {
+                g.verts.truncate(before);
+            }
         }
     }
     g
+}
+
+/// Which caps and strips are not an exact repeat (the same coordinates, bit for bit) of one before them (`first`) or after them.
+/// Only exact repeats are left out, so the body covers exactly the same pixels; a path that runs over itself does repeat exactly,
+/// because its pieces come from the same control points.
+fn unrepeated(placed: &[P], first: bool) -> (Vec<bool>, Vec<bool>) {
+    let q = |p: P| (p[0].to_bits(), p[1].to_bits());
+    let n = placed.len();
+    let (mut cap_on, mut quad_on) = (vec![false; n], vec![false; n.saturating_sub(1)]);
+    let (mut caps, mut quads) = (std::collections::HashSet::new(), std::collections::HashSet::new());
+    let order: Vec<usize> = if first { (0..n).collect() } else { (0..n).rev().collect() };
+    for i in order {
+        cap_on[i] = caps.insert(q(placed[i]));
+        if i + 1 < n {
+            let (a, b) = (q(placed[i]), q(placed[i + 1]));
+            quad_on[i] = quads.insert(if a <= b { (a, b) } else { (b, a) });
+        }
+    }
+    (cap_on, quad_on)
+}
+
+/// Appends the body's caps and strips (those switched on) to `g.verts`; returns each point's cap range. With `record` the strips'
+/// ranges go into `g.quads` too.
+fn emit_body(g: &mut SliderGeom, placed: &[P], keep: &[(P, bool)], cap_on: &[bool], quad_on: &[bool], record: bool) -> Vec<Range<u32>> {
+    let mut caps = Vec::with_capacity(keep.len());
+    for (i, (_, is_orig)) in keep.iter().enumerate() {
+        let s = g.verts.len() as u32;
+        if *is_orig && cap_on[i] {
+            SliderGeom::cap_verts(placed[i], g.radius, &mut g.verts);
+        }
+        caps.push(s..g.verts.len() as u32);
+        if i + 1 < keep.len() {
+            let s = g.verts.len() as u32;
+            if quad_on[i] {
+                SliderGeom::quad_verts(placed[i], placed[i + 1], g.norms[i], g.radius, &mut g.verts);
+            }
+            if record {
+                g.quads.push(s..g.verts.len() as u32);
+            }
+        }
+    }
+    caps
 }
 
 fn ease_out_quad(t: f32) -> f32 {
@@ -286,7 +325,7 @@ impl Scene {
             .map(|o| match &o.kind {
                 Kind::Slider(s) => {
                     let p = map.stacked(o);
-                    Some(build_geom(&s.path.pts, [p[0] + OFF[0], p[1] + OFF[1]], radius))
+                    Some(build_geom(&s.path, [p[0] + OFF[0], p[1] + OFF[1]], radius))
                 }
                 _ => None,
             })
@@ -730,7 +769,7 @@ impl Scene {
                         let mut head = None;
                         let mut tail = None;
                         if snake_in < 1.0 {
-                            let (i, exact) = g.point_at(snake_in);
+                            let (i, exact) = g.point_at(&s.path, s.length, snake_in);
                             to = i;
                             head = Some((g.pts[i], exact, g.norms[i.min(g.norms.len() - 1)]));
                         }
@@ -743,11 +782,11 @@ impl Scene {
                                 // from the far end when it runs back)
                                 let along = (prog - (s.slides - 1) as f32).clamp(0.0, 1.0);
                                 if s.slides % 2 == 1 {
-                                    let (j, exact) = g.point_at(along);
+                                    let (j, exact) = g.point_at(&s.path, s.length, along);
                                     from = (j + 1).min(nseg);
                                     tail = Some((g.pts[from], exact, g.norms[j.min(g.norms.len() - 1)]));
                                 } else {
-                                    let (j, exact) = g.point_at(1.0 - along);
+                                    let (j, exact) = g.point_at(&s.path, s.length, 1.0 - along);
                                     to = j;
                                     head = Some((g.pts[j], exact, g.norms[j.min(g.norms.len() - 1)]));
                                 }
@@ -1049,6 +1088,62 @@ mod cursor_tests {
         assert!((expand_at(&segs, 1150.0) - 1.3).abs() < 1e-6);
         assert!((expand_at(&segs, 1250.0) - 1.075).abs() < 1e-3);
         assert!((expand_at(&segs, 1400.0) - 1.0).abs() < 1e-6);
+    }
+}
+
+#[cfg(test)]
+mod body_tests {
+    use super::*;
+    use crate::path::{CurveKind, Path};
+
+    /// A path that zig-zags in 1 px steps (shorter than the old 1.5 px thinning distance) and back over itself, as Aspire maps do.
+    fn zigzag() -> Path {
+        let mut ctrl = vec![[0.0, 0.0]];
+        for k in 0..200 {
+            let x = (k % 20) as f32 * 1.0;
+            ctrl.push([x, if k % 2 == 0 { 0.8 } else { 0.0 }]);
+        }
+        Path::build(CurveKind::Linear, &ctrl, 0.0)
+    }
+
+    #[test]
+    fn the_body_keeps_every_point_of_the_path_and_its_ends_follow_the_path_by_distance() {
+        let path = zigzag();
+        let g = build_geom(&path, [10.0, 20.0], 30.0);
+        // nothing of the path is left out (any thinning changes the drawn body)
+        let placed: Vec<P> = path.pts.iter().map(|p| [p[0] + 10.0, p[1] + 20.0]).collect();
+        assert_eq!(g.pts, placed, "the body's points are the path's points");
+        // the point before a trim is never past the exact end, measured along the path
+        let len = path.length();
+        for k in 0..=100 {
+            let f = k as f32 / 100.0;
+            let (i, exact) = g.point_at(&path, len, f);
+            let ball = path.at(f * len).0;
+            assert_eq!(exact, [ball[0] + 10.0, ball[1] + 20.0]);
+            assert!(g.cum[i] <= f + 1e-6 && g.cum.get(i + 1).is_none_or(|c| *c > f - 1e-6), "f {f}: kept point {i} at {}", g.cum[i]);
+        }
+    }
+
+    #[test]
+    fn the_copies_without_repeats_cover_what_the_whole_mesh_covers() {
+        let path = zigzag();
+        let g = build_geom(&path, [0.0, 0.0], 30.0);
+        assert!(!g.caps_first.is_empty() && !g.caps_last.is_empty(), "this path repeats itself: the copies should be made");
+        // the caps and strips a vertex range draws, as their vertices (the length of the offset is what is drawn, so a strip drawn
+        // the other way round, whose offsets point the other way, is the same strip)
+        let shapes = |r: std::ops::Range<u32>| {
+            let mut s: Vec<[u32; 4]> = g.verts[r.start as usize..r.end as usize].iter().map(|v| [v[0].to_bits(), v[1].to_bits(), v[2].abs().to_bits(), v[3].abs().to_bits()]).collect();
+            s.sort_unstable();
+            s.dedup();
+            s
+        };
+        let n = g.caps.len();
+        for to in [1, n / 3, n / 2, n - 1] {
+            assert_eq!(shapes(g.caps_first[0].start..g.caps_first[to].end), shapes(g.caps[0].start..g.caps[to].end), "from the start to {to}");
+        }
+        for from in [0, n / 3, n / 2, n - 2] {
+            assert_eq!(shapes(g.caps_last[from].start..g.caps_last[n - 1].end), shapes(g.caps[from].start..g.caps[n - 1].end), "from {from} to the end");
+        }
     }
 }
 
