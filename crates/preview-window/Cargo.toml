@@ -7,11 +7,6 @@ license.workspace = true
 [dependencies]
 game = { path = "../game" }
 engine = { path = "../engine" }
-pollster = "1.0.1"
 preview = { path = "../preview" }
 rodio = "0.23.0"
 wgpu = "30.0.2"
-winit = "0.30.13"
-
-[target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Graphics_Dwm"] }

@@ -191,6 +191,11 @@ pub fn icon_glyph(p: &egui::Painter, c: Pos2, which: usize, col: Color32) {
             p.circle_stroke(m, 6.5, s);
             p.line_segment([m + Vec2::new(4.8, 4.8), m + Vec2::new(9.5, 9.5)], s);
         }
+        // mix: two circles that overlap
+        11 => {
+            p.circle_stroke(v(-3.5, 0.0), 6.0, s);
+            p.circle_stroke(v(3.5, 0.0), 6.0, s);
+        }
         // export / output: a tray with an arrow up
         _ => {
             p.add(Shape::line(vec![v(-8.0, 2.0), v(-8.0, 8.0), v(8.0, 8.0), v(8.0, 2.0)], s));
@@ -546,47 +551,47 @@ pub fn switch_row(ui: &mut Ui, id: &str, label: &str, on: &mut bool) -> bool {
         *on = !*on;
         changed = true;
     }
-    let t = ease(ui, rid.with("on"), *on);
-    let hov = ease(ui, rid.with("sw"), resp.hovered());
-    let w = 56.0 * (0.75 + 0.25 * t);
-    let sw = Rect::from_min_size(Pos2::new(rect.right() - PAD - 56.0 + (56.0 - w) / 2.0, rect.center().y - 8.0), Vec2::new(w, 16.0));
-    let border = lerp_c(lerp_c(LIGHT4, darken(HIGHLIGHT1, 0.1), hov), HIGHLIGHT1, t);
-    ui.painter().rect_filled(sw, CornerRadius::same(8), lerp_c(Color32::TRANSPARENT, border, t));
-    ui.painter().rect_stroke(sw.shrink(1.0), CornerRadius::same(8), Stroke::new(2.0, border), StrokeKind::Middle);
+    draw_switch(ui, rid, Pos2::new(rect.right() - PAD, rect.center().y), *on, resp.hovered());
     bg_end(ui, bg, rect, rid, resp.hovered(), false, false);
     changed
 }
 
-/// Compact sibling of the settings slider for the transport bar and animation scrub: a rounded track, purple fill clipped to the
-/// bar shape, and an internal slim off-white pill marker kept clear of both ends. Returns the marker's x position.
-/// `end_zone`: over the last part of the bar (a fraction of it: 0.06 as in the settings sliders, less on a long seek bar) the fill
-/// grows from the marker to the end of the bar; at 0 there is no fill.
-pub fn mini_track(ui: &Ui, id: &str, area: Rect, f: f32, hot: bool, end_zone: f32) -> f32 {
+/// The switch of a switch row, drawn with its right end at `right` (its middle at `right.y`); `id` keeps its easing.
+pub fn draw_switch(ui: &Ui, id: Id, right: Pos2, on: bool, hovered: bool) {
+    let t = ease(ui, id.with("on"), on);
+    let hov = ease(ui, id.with("sw"), hovered);
+    let w = 56.0 * (0.75 + 0.25 * t);
+    let sw = Rect::from_min_size(Pos2::new(right.x - 56.0 + (56.0 - w) / 2.0, right.y - 8.0), Vec2::new(w, 16.0));
+    let border = lerp_c(lerp_c(LIGHT4, darken(HIGHLIGHT1, 0.1), hov), HIGHLIGHT1, t);
+    ui.painter().rect_filled(sw, CornerRadius::same(8), lerp_c(Color32::TRANSPARENT, border, t));
+    ui.painter().rect_stroke(sw.shrink(1.0), CornerRadius::same(8), Stroke::new(2.0, border), StrokeKind::Middle);
+}
+
+/// Compact sibling of the settings slider for the transport bar and animation scrub: a thin rounded track, a purple fill up to the
+/// knob, and a round off-white knob. Returns the knob's x position.
+pub fn mini_track(ui: &Ui, id: &str, area: Rect, f: f32, hot: bool) -> f32 {
     let f = f.clamp(0.0, 1.0);
     let h = ease(ui, ui.scope_id().with(("mt", id)), hot);
-    let bar_h = area.height().min(16.0).max(12.0);
-    let bar = Rect::from_center_size(area.center(), Vec2::new(area.width(), bar_h));
-    let rad = CornerRadius::same(6);
-    let track = lerp_c(BACKGROUND5, Color32::BLACK, 0.15);
-    ui.painter().rect_filled(bar, rad, track);
-    let mw = 6.0;
-    let margin = 3.0;
-    let room = mw + 2.0 * margin;
-    let travel = (bar.width() - room).max(1.0);
-    let x = bar.left() + room * 0.5 + travel * f;
+    let c = area.center().y;
+    let bar = Rect::from_min_max(Pos2::new(area.left(), c - TRACK_H * 0.5), Pos2::new(area.right(), c + TRACK_H * 0.5));
+    let rad = CornerRadius::same((TRACK_H * 0.5) as u8);
+    ui.painter().rect_filled(bar, rad, lerp_c(BACKGROUND5, Color32::BLACK, 0.15));
+    let x = track_x(area, f);
+    // (the fill runs to the knob's middle, so the knob covers where it ends, at 0 and at the end too)
     let fill_col = lerp_c(Color32::from_rgb(0x5e, 0x45, 0xc4), Color32::from_rgb(0x74, 0x5a, 0xe4), h);
-    let zone = end_zone.clamp(1e-3, 1.0);
-    let fill_end = x + (bar.right() - x) * ((f - (1.0 - zone)) / zone).clamp(0.0, 1.0);
-    let vis = ui.ctx().animate_bool_with_time(ui.scope_id().with(("mt-vis", id)), f > 1e-4, 0.10);
-    if vis > 0.01 {
-        let opacity = (0.75 + 0.25 * f) * vis;
-        let clip = Rect::from_min_max(bar.min, Pos2::new(fill_end, bar.bottom()));
-        ui.painter().with_clip_rect(clip).rect_filled(bar, rad, fill_col.gamma_multiply(opacity));
-    }
-    let marker = Rect::from_center_size(Pos2::new(x, bar.center().y), Vec2::new(mw, (bar_h - 6.0).max(6.0)));
+    ui.painter().rect_filled(Rect::from_min_max(bar.min, Pos2::new(x, bar.bottom())), rad, fill_col);
     let mcol = lerp_c(Color32::from_rgb(0xe8, 0xe4, 0xf6), Color32::WHITE, h);
-    ui.painter().rect_filled(marker, CornerRadius::same(3), mcol);
+    ui.painter().circle_filled(Pos2::new(x, c), KNOB_R, mcol);
     x
+}
+
+/// The transport sliders' track height and knob radius; the knob's middle travels from `KNOB_R` in from each end of the bar.
+pub const TRACK_H: f32 = 6.0;
+pub const KNOB_R: f32 = 7.0;
+
+/// Where `mini_track` puts the knob's middle for `f` (0..1) on `bar`.
+pub fn track_x(bar: Rect, f: f32) -> f32 {
+    bar.left() + KNOB_R + (bar.width() - 2.0 * KNOB_R).max(1.0) * f.clamp(0.0, 1.0)
 }
 
 /// Shared eased pill button for docks, toolbars, speed popups and canvas bars.
@@ -628,11 +633,6 @@ pub fn menu_chip_width(ui: &Ui, label: &str) -> f32 {
 
 pub fn pill(ui: &mut Ui, r: Rect, id: &str, label: &str, on: bool, enabled: bool, tip: &str) -> bool {
     pill_resp(ui, r, id, label, on, enabled, tip).clicked() && enabled
-}
-
-#[allow(dead_code)]
-pub fn slider_row_ex(ui: &mut Ui, id: &str, caption_text: &str, value_text: &str, v: &mut f32, step: f32) -> (bool, Option<String>) {
-    slider_row_def(ui, id, caption_text, value_text, v, step, None)
 }
 
 pub fn slider_row_def(ui: &mut Ui, id: &str, caption_text: &str, value_text: &str, v: &mut f32, step: f32, default_f: Option<f32>) -> (bool, Option<String>) {
@@ -770,8 +770,6 @@ pub fn slider_row_def(ui: &mut Ui, id: &str, caption_text: &str, value_text: &st
     if off.abs() < 0.02 && vel.abs() < 0.5 {
         off = 0.0;
         vel = 0.0;
-    } else {
-        ui.ctx().request_repaint();
     }
     ui.memory_mut(|m| m.data.insert_temp(spring_id, (off, vel, *v)));
     let kxv = kx + off;
@@ -791,49 +789,73 @@ pub fn slider_row_def(ui: &mut Ui, id: &str, caption_text: &str, value_text: &st
     p.rect_filled(Rect::from_center_size(Pos2::new(kxv, bar.center().y), Vec2::new(8.0, bar.height() - 6.0)), CornerRadius::same(4), lerp_c(Color32::from_rgb(0xea, 0xe5, 0xff), Color32::WHITE, hov));
     bg_end(ui, bg, rect, rid, resp.hovered() || resp.dragged(), false, false);
     (changed, typed)
-
 }
 
-/// A slider over `min..max` that moves in whole `step`s (so every value it shows can be landed on) and can be typed into: a click on the
-/// number opens a box, and `per_unit` is how many of the shown units make 1 of the value (100 for a value shown in percent). Returns true
-/// when the value changed.
-#[allow(dead_code)]
-pub fn value_slider(ui: &mut Ui, id: &str, caption: &str, shown: &str, v: &mut f32, min: f32, max: f32, step: f32, per_unit: f32) -> bool {
-    value_slider_ex(ui, id, caption, shown, v, (min, max), (min, max), step, per_unit)
+/// What a range slider moves over: `min..max` in whole `step`s (so every value it shows can be landed on). A typed number is read as
+/// `per_unit` shown units to 1 of the value (100 for a value shown in percent), may go as far as `hard`, and is snapped to the step
+/// when `snap_typed`. Double-clicking goes back to `default`.
+struct Range {
+    min: f32,
+    max: f32,
+    step: f32,
+    hard: (f32, f32),
+    per_unit: f32,
+    snap_typed: bool,
+    default: Option<f32>,
 }
 
-/// `value_slider` whose typed values may go beyond the range of the bar (`hard`): the bar is as short as can be dragged without skipping a step.
-#[allow(dead_code)]
-pub fn value_slider_ex(ui: &mut Ui, id: &str, caption: &str, shown: &str, v: &mut f32, (min, max): (f32, f32), hard: (f32, f32), step: f32, per_unit: f32) -> bool {
-    value_slider_def(ui, id, caption, shown, v, (min, max), hard, step, per_unit, None)
+/// A slider row over a `Range`, showing `shown`; the number can be typed into (a click on it opens a box). True when the value
+/// changed.
+fn range_slider(ui: &mut Ui, id: &str, caption: &str, shown: &str, v: &mut f32, r: Range) -> bool {
+    let range = (r.max - r.min).max(1e-6);
+    let snap = |x: f32| ((x / r.step).round() * r.step * 1e5).round() / 1e5;
+    let mut f = ((*v - r.min) / range).clamp(0.0, 1.0);
+    let def_f = r.default.map(|d| ((d - r.min) / range).clamp(0.0, 1.0));
+    let (moved, typed) = slider_row_def(ui, id, caption, shown, &mut f, r.step / range, def_f);
+    let mut to = moved.then(|| snap(r.min + f * range).clamp(r.min, r.max));
+    if let Some(x) = typed.as_deref().and_then(typed_number) {
+        let x = x / r.per_unit;
+        to = Some(if r.snap_typed { snap(x) } else { x }.clamp(r.hard.0, r.hard.1));
+    }
+    match to {
+        Some(x) if (x - *v).abs() > 1e-6 => {
+            *v = x;
+            true
+        }
+        _ => false,
+    }
 }
 
+/// A slider row over `min..max` that moves in round steps (`nice_step`), showing `show` of the value. A typed number is taken as it
+/// is, inside the range. Double-clicking goes back to `default` (when given). True when the value changed.
+pub fn slider(ui: &mut Ui, id: &str, label: &str, v: &mut f32, min: f32, max: f32, default: Option<f32>, show: impl Fn(f32) -> String) -> bool {
+    range_slider(ui, id, label, &show(*v), v, Range { min, max, step: nice_step(max - min), hard: (min, max), per_unit: 1.0, snap_typed: false, default })
+}
+
+/// A slider row over `min..max` in whole `step`s, showing `shown`. A typed number is in units of `1 / per_unit` (100 for a value shown in
+/// percent), snapped to the step and may go beyond the bar as far as `hard`. Double-clicking goes back to `default_v`. True when the
+/// value changed.
 #[allow(clippy::too_many_arguments)]
 pub fn value_slider_def(ui: &mut Ui, id: &str, caption: &str, shown: &str, v: &mut f32, (min, max): (f32, f32), hard: (f32, f32), step: f32, per_unit: f32, default_v: Option<f32>) -> bool {
-    let range = (max - min).max(1e-6);
-    let snap = |x: f32| (((x / step).round() * step * 1e5).round() / 1e5).clamp(min, max);
-    let mut f = ((*v - min) / range).clamp(0.0, 1.0);
-    let def_f = default_v.map(|d| ((d - min) / range).clamp(0.0, 1.0));
-    let (moved, typed) = slider_row_def(ui, id, caption, shown, &mut f, step / range, def_f);
-    let mut changed = false;
-    if moved {
-        let x = snap(min + f * range);
-        if (x - *v).abs() > 1e-6 {
-            *v = x;
-            changed = true;
-        }
+    range_slider(ui, id, caption, shown, v, Range { min, max, step, hard, per_unit, snap_typed: true, default: default_v })
+}
+
+/// The step of a slider over `range`: one over twenty or more units moves in whole ones, so that no value is skipped; a shorter one in
+/// 1, 2 or 5 times a power of ten, some 80 steps over the bar.
+fn nice_step(range: f32) -> f32 {
+    if range >= 20.0 {
+        return 1.0;
     }
-    if let Some(text) = typed {
-        let n: String = text.trim().chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | ',')).collect();
-        if let Ok(x) = n.replace(',', ".").parse::<f32>() {
-            let x = (((x / per_unit / step).round() * step * 1e5).round() / 1e5).clamp(hard.0, hard.1);
-            if (x - *v).abs() > 1e-6 {
-                *v = x;
-                changed = true;
-            }
-        }
-    }
-    changed
+    let raw = (range / 80.0).max(1e-4);
+    let p = 10f32.powf(raw.log10().floor());
+    let m = raw / p;
+    p * if m >= 5.0 { 5.0 } else if m >= 2.0 { 2.0 } else { 1.0 }
+}
+
+/// The first number in a text typed by the user (a unit after it, like "ms" or "%", is ignored).
+fn typed_number(s: &str) -> Option<f32> {
+    let t: String = s.trim().chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | ',')).collect();
+    t.replace(',', ".").parse::<f32>().ok()
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -979,4 +1001,54 @@ pub fn sidebar_item(ui: &mut Ui, label: &str, icon: usize, selected: bool) -> Re
     let bar = Rect::from_center_size(Pos2::new(rect.left() + 8.0, rect.center().y), Vec2::new(4.0, h));
     ui.painter().rect_filled(bar, CornerRadius::same(2), Color32::from_rgba_unmultiplied(HIGHLIGHT1.r(), HIGHLIGHT1.g(), HIGHLIGHT1.b(), (sel * 255.0) as u8));
     resp
+}
+
+#[cfg(test)]
+mod slider_tests {
+    use super::*;
+
+    #[test]
+    fn sliders_move_in_round_steps_and_typed_numbers_are_read() {
+        assert_eq!(nice_step(39.0), 1.0);
+        assert_eq!(nice_step(1.0), 0.01);
+        assert_eq!(nice_step(126.0), 1.0);
+        assert_eq!(nice_step(255.0), 1.0);
+        assert_eq!(nice_step(3.0), 0.02);
+        // 8 is a multiple of the step of a 1..40 slider
+        let step = nice_step(39.0);
+        assert!(((8.0f32 / step).round() * step - 8.0).abs() < 1e-6);
+        assert_eq!(typed_number("8"), Some(8.0));
+        assert_eq!(typed_number(" 7,5 levels"), Some(7.5));
+        assert_eq!(typed_number("-3 px"), Some(-3.0));
+        assert_eq!(typed_number("abc"), None);
+    }
+
+    /// Drags a slider with the pointer through a few frames of a headless egui.
+    #[test]
+    fn a_slider_dragged_with_the_pointer_lands_on_round_values() {
+        let ctx = egui::Context::default();
+        let mut v = 6.0f32;
+        let frame = |ctx: &egui::Context, events: Vec<egui::Event>, mods: egui::Modifiers, v: &mut f32| {
+            let mut raw = egui::RawInput::default();
+            raw.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(400.0, 300.0)));
+            let _ = mods;
+            raw.events = events;
+            let _ = ctx.run_ui(raw, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                slider(ui, "t", "Threshold", v, 1.0, 40.0, None, |x| format!("{x:.1} levels"));
+            });
+        };
+        frame(&ctx, vec![], egui::Modifiers::NONE, &mut v);
+        // the bar is the right half of the row: x from 200 to ~390 at this width
+        let press = |x: f32, y: f32| vec![egui::Event::PointerMoved(Pos2::new(x, y)), egui::Event::PointerButton { pos: Pos2::new(x, y), button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }];
+        frame(&ctx, press(300.0, 30.0), egui::Modifiers::NONE, &mut v);
+        for k in 0..6 {
+            frame(&ctx, vec![egui::Event::PointerMoved(Pos2::new(300.0 + k as f32 * 2.0, 30.0))], egui::Modifiers::NONE, &mut v);
+        }
+        let steps = v / 1.0;
+        assert!((steps - steps.round()).abs() < 1e-3, "{v} is a whole number");
+        let after_fast = v;
+        frame(&ctx, vec![egui::Event::PointerButton { pos: Pos2::new(312.0, 30.0), button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }], egui::Modifiers::NONE, &mut v);
+        assert!(after_fast > 6.0 && after_fast < 39.0, "{after_fast}");
+    }
 }

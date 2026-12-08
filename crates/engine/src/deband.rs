@@ -541,7 +541,7 @@ fn rebuild_plane(v: &[f32], valid: &[bool], w: usize, h: usize, thr: f32, reach:
     let lvl: Vec<i32> = v.iter().map(|x| x.round().clamp(0.0, 255.0) as i32).collect();
     let ok = valid;
     let thr = (thr.round() as i32).max(1);
-    let (up, dn) = rayon::join(|| border_seeds(&lvl, &ok, w, h, thr, true), || border_seeds(&lvl, &ok, w, h, thr, false));
+    let (up, dn) = rayon::join(|| border_seeds(&lvl, ok, w, h, thr, true), || border_seeds(&lvl, ok, w, h, thr, false));
     // the slope of a band (levels per pixel) and its width, at each of its pixels, where it has both borders
     let secant = |j: usize| -> Option<f32> {
         let (u, d) = (up[j], dn[j]);
@@ -649,38 +649,75 @@ fn rebuild_plane(v: &[f32], valid: &[bool], w: usize, h: usize, thr: f32, reach:
         // the smoothest picture that still rounds to the stored levels: each pass takes a step against the bending energy (the
         // biharmonic: the Laplacian of the Laplacian, so straight slopes are left exactly as they are and curves nearly so), then
         // holds every pixel inside the half-level box of its level. Only pixels of the same slope count as neighbors; across a wall
-        // the picture is taken to go on flat.
+        // the picture is taken to go on flat. What the passes need is worked out first and the rest let go (the borders found and the
+        // plateaus took most of the memory, and a pass needs none of it).
         let (wi, hi) = (w as i64, h as i64);
-        let nb4 = |i: usize| -> [usize; 4] {
-            let (x, y) = ((i % w) as i64, (i / w) as i64);
-            [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)].map(|(dx, dy)| {
-                let (nx, ny) = (x + dx, y + dy);
-                if nx < 0 || ny < 0 || nx >= wi || ny >= hi {
-                    return i;
+        let links: Vec<u8> = (0..n)
+            .into_par_iter()
+            .map(|i| {
+                let (x, y) = ((i % w) as i64, (i / w) as i64);
+                let mut m = 0u8;
+                for (k, (dx, dy)) in NB4.into_iter().enumerate() {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx >= 0 && ny >= 0 && nx < wi && ny < hi {
+                        let j = (ny * wi + nx) as usize;
+                        if ok[j] && !is_wall(&lvl, ok, w, h, i, j, dx, dy, thr) {
+                            m |= 1 << k;
+                        }
+                    }
                 }
-                let j = (ny * wi + nx) as usize;
-                if ok[j] && !is_wall(&lvl, &ok, w, h, i, j, dx, dy, thr) { j } else { i }
+                m
             })
-        };
-        let links: Vec<[usize; 4]> = (0..n).into_par_iter().map(nb4).collect();
-        let mut lap = vec![0.0f32; n];
-        for _ in 0..passes {
-            lap.par_iter_mut().enumerate().for_each(|(i, d)| {
-                *d = if ok[i] { links[i].iter().map(|&j| out[j]).sum::<f32>() - 4.0 * out[i] } else { 0.0 };
-            });
-            out.par_iter_mut().enumerate().for_each(|(i, o)| {
-                if !ok[i] {
-                    return;
-                }
-                let bi = links[i].iter().map(|&j| lap[j]).sum::<f32>() - 4.0 * lap[i];
-                let (lo, hi) = bounds(i);
-                // (the largest eigenvalue of the biharmonic on this grid is 64: a step under 2/64 keeps it stable)
-                *o = (*o - bi * (0.9 / 32.0)).clamp(lo, hi);
-            });
-        }
+            .collect();
+        let lohi: Vec<[f32; 2]> = (0..n).into_par_iter().map(|i| bounds(i).into()).collect();
+        drop((up, dn, up_label, up_info, dn_label, dn_info, lvl));
+        relax(&mut out, ok, &links, &lohi, w, passes);
     }
     out
 }
+
+/// The four neighbors a relaxing pass looks at, in this order (the bits of `relax`'s links).
+const NB4: [(i64, i64); 4] = [(-1, 0), (1, 0), (0, -1), (0, 1)];
+
+/// `passes` steps of `Mode::Relax` on `out` (a plane `w` wide): `links` says which of the four neighbors (`NB4`, a bit each) is of the
+/// same slope (one that is not counts as the pixel itself), `lohi` the values each pixel may take. On the graphics card when there is
+/// one (`gpu::relax`), the same steps on the processor otherwise.
+pub fn relax(out: &mut [f32], ok: &[bool], links: &[u8], lohi: &[[f32; 2]], w: usize, passes: usize) {
+    if passes == 0 || crate::gpu::relax(out, ok, links, lohi, w, passes) {
+        return;
+    }
+    let nb = |i: usize, m: u8, k: usize| -> usize {
+        if m >> k & 1 == 0 {
+            return i;
+        }
+        match k {
+            0 => i - 1,
+            1 => i + 1,
+            2 => i - w,
+            _ => i + w,
+        }
+    };
+    let mut lap = vec![0.0f32; out.len()];
+    for _ in 0..passes {
+        let cur: &[f32] = out;
+        lap.par_iter_mut().enumerate().for_each(|(i, d)| {
+            let m = links[i];
+            *d = if ok[i] { cur[nb(i, m, 0)] + cur[nb(i, m, 1)] + cur[nb(i, m, 2)] + cur[nb(i, m, 3)] - 4.0 * cur[i] } else { 0.0 };
+        });
+        out.par_iter_mut().enumerate().for_each(|(i, o)| {
+            if !ok[i] {
+                return;
+            }
+            let m = links[i];
+            let bi = lap[nb(i, m, 0)] + lap[nb(i, m, 1)] + lap[nb(i, m, 2)] + lap[nb(i, m, 3)] - 4.0 * lap[i];
+            // (the largest eigenvalue of the biharmonic on this grid is 64: a step under 2/64 keeps it stable)
+            *o = (*o - bi * (0.9 / 32.0)).clamp(lohi[i][0], lohi[i][1]);
+        });
+    }
+}
+
+/// Pixels above which `rebuild` does two planes at a time instead of four (a million: 1280 x 800).
+const BIG_PLANE: usize = 1 << 20;
 
 /// The picture with its banded gradients rebuilt (a `Mode` that `rebuilds`), in the straight color and alpha that were stored as
 /// 8-bit levels. `reach`: half the widest band that is rebuilt. A threshold of 0 leaves that part alone.
@@ -691,19 +728,23 @@ pub fn rebuild(src: &Img, reach: f32, thr_rgb: f32, thr_a: f32, mode: Mode, pass
     // the color is only known where something is there (and is unsure where the alpha is very low)
     let seen: Vec<bool> = alpha.iter().map(|a| *a >= 2.5).collect();
     let straight = |k: usize| -> Vec<f32> { src.px.iter().map(|p| if p[3] > 1e-6 { (p[k] / p[3]).clamp(0.0, 1.0) * 255.0 } else { 0.0 }).collect() };
-    // the four planes at once (most of the work, the border sweeps, goes along each plane in order)
-    let (a2, rgb) = rayon::join(
-        || if thr_a > 0.0 { rebuild_plane(&alpha, &all, w, h, thr_a, reach, mode, passes) } else { alpha.clone() },
-        || -> Vec<Vec<f32>> {
-            (0..3)
-                .into_par_iter()
-                .map(|k| {
-                    let s = straight(k);
-                    if thr_rgb > 0.0 { rebuild_plane(&s, &seen, w, h, thr_rgb, reach, mode, passes) } else { s }
-                })
-                .collect()
-        },
-    );
+    let plane = |k: usize| -> Vec<f32> {
+        if k == 3 {
+            if thr_a > 0.0 { rebuild_plane(&alpha, &all, w, h, thr_a, reach, mode, passes) } else { alpha.clone() }
+        } else {
+            let s = straight(k);
+            if thr_rgb > 0.0 { rebuild_plane(&s, &seen, w, h, thr_rgb, reach, mode, passes) } else { s }
+        }
+    };
+    // the four planes at once (most of the work, the border sweeps, goes along each plane in order); a large picture two at a time,
+    // as each plane needs some 60 bytes a pixel while it is rebuilt (a 2048 x 1152 picture: 486 MB at once, 4 by 4)
+    let mut planes: Vec<Vec<f32>> = if w * h > BIG_PLANE {
+        let ((r, g), (b, a)) = (rayon::join(|| plane(0), || plane(1)), rayon::join(|| plane(2), || plane(3)));
+        vec![r, g, b, a]
+    } else {
+        (0..4).into_par_iter().map(plane).collect()
+    };
+    let (a2, rgb) = (planes.pop().unwrap(), planes);
     let px = (0..w * h)
         .into_par_iter()
         .map(|i| {

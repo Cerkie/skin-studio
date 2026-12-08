@@ -1,21 +1,10 @@
 //! More of the Argon skin: the spinner (ArgonSpinner / ArgonSpinnerDisc), judgements with ring explosions
 //! (ArgonJudgementPiece; Argon Pro hides Great) and the cursor trail (ArgonCursorTrail).
 use crate::path::P;
-use crate::scene::Frame;
-use crate::scene::Scene;
+use crate::scene::{ease_out_quad, ease_out_quint, frac, Frame, Scene};
 use crate::spinner::SpinnerInfo;
 
 const PINK: [f32; 3] = [0.988, 0.38, 0.561];
-
-fn ease_out_quad(t: f32) -> f32 {
-    1.0 - (1.0 - t) * (1.0 - t)
-}
-fn ease_out_quint(t: f32) -> f32 {
-    1.0 - (1.0 - t).powi(5)
-}
-fn frac(t: f32, a: f32, b: f32) -> f32 {
-    ((t - a) / (b - a).max(1e-6)).clamp(0.0, 1.0)
-}
 
 impl Scene {
     /// Digits of lazer's bold text at `size` units tall, centerd on `pos`.

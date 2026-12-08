@@ -110,7 +110,8 @@ pub struct Beatmap {
     pub slider_border: Option<[f32; 3]>,
     pub slider_track: Option<[f32; 3]>,
     pub objects: Vec<HitObject>,
-    pub dir: PathBuf,
+    /// Where the map's files are read: its folder, or where lazer keeps them for a map of its library.
+    pub files: crate::realm::Files,
     /// The map's difficulty and set on osu.ppy.sh (`BeatmapID`, `BeatmapSetID`; 0 or below when it was never uploaded).
     pub online_id: i64,
     pub online_set_id: i64,
@@ -150,11 +151,19 @@ impl Beatmap {
         (beat, sv, last)
     }
 
+    /// Reads an .osu file: one in a folder, or a difficulty of osu!lazer's library (`realm::map_path`).
     pub fn parse_file(path: &FsPath) -> Result<Beatmap, String> {
-        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let (files, real) = match crate::realm::set_files(path) {
+            Some(f) => {
+                let real = f.get(&path.file_name().unwrap_or_default().to_string_lossy());
+                (f, real)
+            }
+            None => (crate::realm::Files::Dir(path.parent().map(|p| p.to_path_buf()).unwrap_or_default()), path.to_path_buf()),
+        };
+        let bytes = std::fs::read(&real).map_err(|e| format!("{}: {e}", path.display()))?;
         let text = String::from_utf8_lossy(&bytes);
         let mut bm = Beatmap::parse(&text);
-        bm.dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        bm.files = files;
         Ok(bm)
     }
 
@@ -427,8 +436,21 @@ impl Beatmap {
         [o.pos[0] + off, o.pos[1] + off]
     }
 
+    /// Where a file of the map's folder is (by its name as the .osu gives it).
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.files.get(name)
+    }
+
     pub fn audio_path(&self) -> PathBuf {
-        self.dir.join(&self.audio)
+        self.file(&self.audio)
+    }
+
+    /// The files at the top of the map's folder, as (file name, where it is).
+    pub fn top_files(&self) -> Vec<(String, PathBuf)> {
+        match &self.files {
+            crate::realm::Files::Lazer(_, f) => f.iter().filter(|(n, _)| !n.contains('/')).map(|(n, p)| (n.clone(), p.clone())).collect(),
+            crate::realm::Files::Dir(d) => std::fs::read_dir(d).into_iter().flatten().flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())).collect(),
+        }
     }
 }
 

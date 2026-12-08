@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
-use crate::studio::{Msg, PickKind, Studio};
+use crate::studio::{How, Msg, PickKind, Studio};
 use crate::theme::{self as th, pal::*, Kind};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -70,7 +70,8 @@ struct Set {
 }
 
 /// The orders of osu!lazer's song select (`SortMode`), with the same names.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Sort {
     Artist,
     Author,
@@ -102,26 +103,6 @@ impl Sort {
             Sort::Source => "Source",
             Sort::Title => "Title",
         }
-    }
-
-    fn key(self) -> &'static str {
-        match self {
-            Sort::Artist => "artist",
-            Sort::Author => "author",
-            Sort::Bpm => "bpm",
-            Sort::DateAdded => "date_added",
-            Sort::DateRanked => "date_ranked",
-            Sort::DateSubmitted => "date_submitted",
-            Sort::Difficulty => "difficulty",
-            Sort::LastPlayed => "last_played",
-            Sort::Length => "length",
-            Sort::Source => "source",
-            Sort::Title => "title",
-        }
-    }
-
-    fn from_key(k: &str) -> Sort {
-        Sort::ALL.into_iter().find(|s| s.key() == k).unwrap_or(Sort::Title)
     }
 
     /// Which way the order goes, in words: as the game orders it, or turned round.
@@ -193,19 +174,18 @@ fn cmp_sets(ix: &Index, a: usize, b: usize, sort: Sort, reverse: bool) -> Orderi
 
 pub struct Index {
     sets: Vec<Set>,
-    lazer_sets: Vec<game::realm::LazerSet>,
-    lazer_dir: Option<PathBuf>,
+    lazer: Option<std::sync::Arc<game::realm::Library>>,
     total: usize,
 }
 
 impl Index {
-    /// The .osu file to play: as it is for osu!stable, copied out of the database (with its music) for osu!lazer.
+    /// The .osu file to play: as it is for osu!stable; for osu!lazer, its name in lazer's library (`realm::map_path`).
     fn resolve(&self, set: usize, diff: usize) -> Result<PathBuf, String> {
         match &self.sets[set].diffs[diff].src {
             Src::File(p) => Ok(p.clone()),
             Src::Lazer { set: ls, name } => {
-                let dir = self.lazer_dir.as_deref().ok_or("osu!lazer's data folder was not found.")?;
-                Ok(game::realm::materialize_set(dir, &self.lazer_sets[*ls])?.join(name))
+                let lib = self.lazer.as_ref().ok_or("osu!lazer's data folder was not found.")?;
+                Ok(game::realm::map_path(&lib.sets[*ls], name))
             }
         }
     }
@@ -233,11 +213,8 @@ pub struct Picker {
     /// The sets (and of each, the difficulties) that match the search, in order; worked out again only when the search, the order
     /// or the list changes. Sorted by difficulty, each difficulty is on its own, as in the game.
     filtered: Option<(Lib, String, Sort, bool, Vec<(usize, Vec<usize>)>)>,
-    sort: Option<Sort>,
     /// The set whose difficulties are shown when nothing is searched.
     expanded: Option<(Lib, usize)>,
-    /// A picked lazer map being copied out of the database.
-    pub fetching: bool,
     thumbs: HashMap<String, Option<egui::TextureHandle>>,
     thumb_order: VecDeque<String>,
     thumb_pending: HashSet<String>,
@@ -285,11 +262,11 @@ impl Picker {
     }
 
     /// Ask for the thumbnail of a set that is on screen.
-    fn want_thumb(&mut self, tx: &std::sync::mpsc::Sender<Msg>, ctx: &egui::Context, key: &str, bg: &Bg) {
+    fn want_thumb(&mut self, tx: &std::sync::mpsc::Sender<Msg>, key: &str, bg: &Bg) {
         if matches!(bg, Bg::None) || self.thumbs.contains_key(key) || self.thumb_pending.contains(key) {
             return;
         }
-        let q = self.queue.get_or_insert_with(|| start_thumb_workers(tx.clone(), ctx.clone())).clone();
+        let q = self.queue.get_or_insert_with(|| start_thumb_workers(tx.clone())).clone();
         let mut jobs = q.jobs.lock().unwrap();
         jobs.push((key.to_string(), bg.clone()));
         // only what was asked for last is still worth making: older requests (scrolled past) are dropped and asked again if they come back
@@ -322,10 +299,10 @@ fn make_thumb(bg: &Bg) -> Option<([usize; 2], Vec<u8>)> {
     Some(([small.width() as usize, small.height() as usize], small.into_raw()))
 }
 
-fn start_thumb_workers(tx: std::sync::mpsc::Sender<Msg>, ctx: egui::Context) -> Arc<ThumbQueue> {
+fn start_thumb_workers(tx: std::sync::mpsc::Sender<Msg>) -> Arc<ThumbQueue> {
     let q = Arc::new(ThumbQueue::default());
     for _ in 0..3 {
-        let (q, tx, ctx) = (q.clone(), tx.clone(), ctx.clone());
+        let (q, tx) = (q.clone(), tx.clone());
         std::thread::spawn(move || loop {
             let job = {
                 let mut jobs = q.jobs.lock().unwrap();
@@ -339,7 +316,6 @@ fn start_thumb_workers(tx: std::sync::mpsc::Sender<Msg>, ctx: egui::Context) -> 
             if tx.send(Msg::MapThumb(key, img)).is_err() {
                 return;
             }
-            ctx.request_repaint();
         });
     }
     q
@@ -379,14 +355,13 @@ fn build(lib: Lib, songs: &str) -> Result<Index, String> {
         let _ = std::fs::remove_file(d.join("map-index-stable.tsv"));
     }
     let mut sets: Vec<Set> = Vec::new();
-    let mut lazer_sets = Vec::new();
-    let mut lazer_dir = None;
+    let mut lazer = None;
     match lib {
         Lib::Lazer => {
             let dir = game::realm::lazer_dir().ok_or("osu!lazer's data folder was not found (set OSU_LAZER_DIR to it).")?;
-            let (ls, maps) = game::realm::read_library(&dir)?;
+            let lib = game::realm::library(&dir)?;
             let mut of_set: HashMap<usize, usize> = HashMap::new();
-            for m in maps {
+            for m in &lib.maps {
                 let si = *of_set.entry(m.set).or_insert_with(|| {
                     let (bg, bg_key) = match &m.background {
                         Some(h) => (Bg::File(game::realm::file_path(&dir, h)), h.clone()),
@@ -407,10 +382,9 @@ fn build(lib: Lib, songs: &str) -> Result<Index, String> {
                     });
                     sets.len() - 1
                 });
-                sets[si].diffs.push(Diff { hay: m.version.to_lowercase(), version: m.version, stars: m.stars, bpm: m.bpm, length: m.length, last_played: m.last_played, src: Src::Lazer { set: m.set, name: m.file } });
+                sets[si].diffs.push(Diff { hay: m.version.to_lowercase(), version: m.version.clone(), stars: m.stars, bpm: m.bpm, length: m.length, last_played: m.last_played, src: Src::Lazer { set: m.set, name: m.file.clone() } });
             }
-            lazer_sets = ls;
-            lazer_dir = Some(dir);
+            lazer = Some(lib.clone());
         }
         Lib::Stable => {
             let dirs = crate::paths::stable_dirs(songs);
@@ -418,7 +392,7 @@ fn build(lib: Lib, songs: &str) -> Result<Index, String> {
             let songs_dir = if !songs.is_empty() {
                 PathBuf::from(songs)
             } else {
-                dirs.first().map(|d| crate::paths::stable_songs(d)).or_else(crate::paths::default_songs).ok_or("No Songs folder was found: choose it in the Preview tab.")?
+                dirs.first().map(|d| crate::paths::stable_songs(d)).or_else(crate::paths::default_songs).ok_or("No Songs folder was found: choose it in the Map menu over the view.")?
             };
             let mut of_folder: HashMap<String, usize> = HashMap::new();
             let mut add = |folder: &str, file: &str, (artist, title, creator, version): (String, String, String, String), m: Option<&game::library::StableMap>| {
@@ -480,7 +454,7 @@ fn build(lib: Lib, songs: &str) -> Result<Index, String> {
         s.diffs.sort_by(|a, b| a.stars.total_cmp(&b.stars).then_with(|| a.version.to_lowercase().cmp(&b.version.to_lowercase())));
     }
     let total = sets.iter().map(|s| s.diffs.len()).sum();
-    Ok(Index { sets, lazer_sets, lazer_dir, total })
+    Ok(Index { sets, lazer, total })
 }
 
 /// The library the browser opens on: the one chosen for random maps, lazer when it is automatic and installed.
@@ -498,26 +472,21 @@ fn start_build(st: &mut Studio, lib: Lib) {
         return;
     }
     st.maps.loading.insert(lib);
-    let (tx, ctx, songs) = (st.tx.clone(), st.ctx.clone(), st.cfg.songs.clone());
+    let (tx, songs) = (st.tx.clone(), st.cfg.songs.clone());
     std::thread::spawn(move || {
         let r = build(lib, &songs).map(Arc::new);
         let _ = tx.send(Msg::MapIndex(lib, r));
-        ctx.request_repaint();
     });
 }
 
-/// Play a difficulty (a lazer one is copied out of the database first, in the background).
-fn pick(st: &mut Studio, ix: Arc<Index>, set: usize, diff: usize) {
-    st.maps.fetching = true;
-    let (tx, ctx) = (st.tx.clone(), st.ctx.clone());
-    std::thread::spawn(move || {
-        let msg = match ix.resolve(set, diff) {
-            Ok(p) => Msg::Picked(PickKind::Map, p),
-            Err(e) => Msg::Status(format!("Could not open that map: {e}")),
-        };
-        let _ = tx.send(msg);
-        ctx.request_repaint();
-    });
+/// Play a difficulty.
+fn pick(st: &mut Studio, ix: &Index, set: usize, diff: usize) {
+    match ix.resolve(set, diff) {
+        Ok(p) => {
+            let _ = st.tx.send(Msg::Picked(PickKind::Map, p));
+        }
+        Err(e) => st.status = format!("Could not open that map: {e}"),
+    }
 }
 
 /// The colour of a star rating, from easy (blue) through green, yellow and red to purple, roughly as osu! shows it.
@@ -611,7 +580,7 @@ pub fn window(root: &mut Ui, st: &mut Studio) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
             if th::button(ui, "Open a file instead...", Kind::Dark, true).on_hover_text("A .osu file, or a .osz / .olz archive").clicked() {
-                st.pick(PickKind::Map);
+                st.pick(PickKind::Map, How::File);
                 close = true;
             }
             if th::button(ui, "Close", Kind::Ghost, true).clicked() {
@@ -627,8 +596,7 @@ pub fn window(root: &mut Ui, st: &mut Studio) {
 /// The sets that match the search, each with its picture, and the difficulties of the open set (or all that match a search).
 fn list(ui: &mut Ui, st: &mut Studio, lib: Lib, ix: Arc<Index>, w: f32, footer_h: f32) {
     let q = st.maps.query.trim().to_lowercase();
-    let sort = *st.maps.sort.get_or_insert_with(|| Sort::from_key(&st.cfg.map_sort));
-    let sort = if sort.available(lib) { sort } else { Sort::Title };
+    let sort = if st.cfg.map_sort.available(lib) { st.cfg.map_sort } else { Sort::Title };
     let reverse = st.cfg.map_sort_reverse;
     if st.maps.filtered.as_ref().is_none_or(|(l, fq, fs, fr, _)| *l != lib || *fq != q || *fs != sort || *fr != reverse) {
         let terms: Vec<&str> = q.split_whitespace().collect();
@@ -681,14 +649,13 @@ fn list(ui: &mut Ui, st: &mut Studio, lib: Lib, ix: Arc<Index>, w: f32, footer_h
     ui.painter().text(Pos2::new(dchip.left() + 24.0, dchip.center().y), Align2::LEFT_CENTER, dir_label, chip_font.clone(), CONTENT1);
     if dresp.clicked() {
         st.cfg.map_sort_reverse = !reverse;
-        st.cfg.save();
     }
     let chip_label = format!("Sort: {}", sort.name());
     let cw = ui.painter().layout_no_wrap(chip_label.clone(), chip_font.clone(), CONTENT1).size().x + 34.0;
     let chip = Rect::from_min_size(Pos2::new(dchip.left() - 6.0 - cw, row.center().y - 13.0), Vec2::new(cw, 26.0));
     {
         let f = FontId::new(13.5, th::light());
-        let s = th::fit_text(ui.painter(), &if st.maps.fetching { "Opening the map...".to_string() } else { count }, &f, chip.left() - row.left() - 12.0);
+        let s = th::fit_text(ui.painter(), &count, &f, chip.left() - row.left() - 12.0);
         ui.painter().text(Pos2::new(row.left(), row.center().y), Align2::LEFT_CENTER, s, f, LIGHT3);
     }
     let cresp = ui.interact(chip, ui.scope_id().with("maps-sort"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
@@ -707,9 +674,7 @@ fn list(ui: &mut Ui, st: &mut Studio, lib: Lib, ix: Arc<Index>, w: f32, footer_h
             }
             ui.painter().text(r.left_center() + Vec2::new(10.0, 0.0), Align2::LEFT_CENTER, s.name(), FontId::new(14.5, egui::FontFamily::Proportional), if s == sort { HIGHLIGHT1 } else { CONTENT1 });
             if ir.clicked() {
-                st.maps.sort = Some(s);
-                st.cfg.map_sort = s.key().to_string();
-                st.cfg.save();
+                st.cfg.map_sort = s;
                 ui.close();
             }
         }
@@ -735,7 +700,7 @@ fn list(ui: &mut Ui, st: &mut Studio, lib: Lib, ix: Arc<Index>, w: f32, footer_h
         }
     }
     let total_h = y;
-    let current = st.resolved_map.clone();
+    let current = st.load.map.clone();
     let is_current = |s: &Src| match s {
         Src::File(p) => current.as_deref() == Some(p.as_path()),
         Src::Lazer { name, .. } => current.as_ref().is_some_and(|c| c.ends_with(name) && c.to_string_lossy().contains("skinstudio")),
@@ -852,15 +817,13 @@ fn list(ui: &mut Ui, st: &mut Studio, lib: Lib, ix: Arc<Index>, w: f32, footer_h
     });
     for si in want {
         let s = &ix.sets[si];
-        let (tx, ctx) = (st.tx.clone(), st.ctx.clone());
-        st.maps.want_thumb(&tx, &ctx, &s.bg_key, &s.bg);
+        let tx = st.tx.clone();
+        st.maps.want_thumb(&tx, &s.bg_key, &s.bg);
     }
     if let Some(si) = toggle {
         st.maps.expanded = if expanded == Some(si) { None } else { Some((lib, si)) };
     }
     if let Some((si, di)) = picked {
-        if !st.maps.fetching {
-            pick(st, ix, si, di);
-        }
+        pick(st, &ix, si, di);
     }
 }

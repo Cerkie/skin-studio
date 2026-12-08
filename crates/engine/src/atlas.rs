@@ -20,65 +20,6 @@ pub struct Atlas {
     pub fps: f32,
 }
 
-fn decode(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut decoder = png::Decoder::new(BufReader::new(file));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-    let mut buf = vec![0; reader.output_buffer_size().ok_or("image too large")?];
-    let info = reader.next_frame(&mut buf).map_err(|e| e.to_string())?;
-    let (w, h) = (info.width, info.height);
-    let px = (w * h) as usize;
-    let rgba = match info.color_type {
-        png::ColorType::Rgba => buf[..px * 4].to_vec(),
-        png::ColorType::Rgb => buf[..px * 3].chunks(3).flat_map(|c| [c[0], c[1], c[2], 255]).collect(),
-        png::ColorType::GrayscaleAlpha => buf[..px * 2].chunks(2).flat_map(|c| [c[0], c[0], c[0], c[1]]).collect(),
-        png::ColorType::Grayscale => buf[..px].iter().flat_map(|&g| [g, g, g, 255]).collect(),
-        other => return Err(format!("unsupported PNG color type {other:?}")),
-    };
-    Ok((w, h, rgba))
-}
-
-pub fn load_dir(dir: &Path, fps: f32) -> Result<Atlas, String> {
-    let mut raw = Vec::new();
-    while let Ok(f) = decode(&dir.join(format!("followpoint-{}.png", raw.len()))) {
-        raw.push(f);
-    }
-    if raw.is_empty() {
-        return Err(format!("no followpoint-0.png in {}", dir.display()));
-    }
-    let drawn: Vec<usize> = (0..raw.len()).filter(|&i| raw[i].0 > 1 || raw[i].1 > 1).collect();
-    let cw = drawn.iter().map(|&i| raw[i].0).max().unwrap_or(1);
-    let ch = drawn.iter().map(|&i| raw[i].1).max().unwrap_or(1);
-    let cols = (8192 / cw).max(1).min(drawn.len().max(1) as u32);
-    let rows = (drawn.len() as u32).div_ceil(cols).max(1);
-    let (width, height) = (cols * cw, rows * ch);
-    let mut rgba = vec![0u8; (width * height * 4) as usize];
-    let mut frames = Vec::with_capacity(raw.len());
-    let mut slot = 0u32;
-    for (w, h, px) in &raw {
-        if *w <= 1 && *h <= 1 {
-            frames.push(FrameInfo { w: *w, h: *h, origin: None });
-            continue;
-        }
-        let (ox, oy) = ((slot % cols) * cw, (slot / cols) * ch);
-        slot += 1;
-        for y in 0..*h {
-            for x in 0..*w {
-                let s = ((y * w + x) * 4) as usize;
-                let d = (((oy + y) * width + ox + x) * 4) as usize;
-                let a = px[s + 3] as u32;
-                for c in 0..3 {
-                    rgba[d + c] = ((px[s + c] as u32 * a + 127) / 255) as u8; // premultiply
-                }
-                rgba[d + 3] = a as u8;
-            }
-        }
-        frames.push(FrameInfo { w: *w, h: *h, origin: Some((ox, oy)) });
-    }
-    Ok(Atlas { width, height, rgba, frames, fps })
-}
-
 impl Atlas {
     /// Write this atlas in a simple binary format so another process (the preview window) can load it.
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -157,7 +98,7 @@ impl Atlas {
             for y in 0..im.h {
                 for x in 0..im.w {
                     let p = im.px[y * im.w + x];
-                    let d = (((oy as usize + y) * width as usize + ox as usize + x) * 4) as usize;
+                    let d = ((oy as usize + y) * width as usize + ox as usize + x) * 4;
                     for c in 0..4 {
                         rgba[d + c] = (p[c].clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
                     }

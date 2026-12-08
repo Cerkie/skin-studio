@@ -412,6 +412,12 @@ pub fn gauss_blur(p: &Plane, sigma: f32) -> Plane {
     let k: Vec<f32> = k.iter().map(|v| v / sum).collect();
     let (w, h) = (p.w, p.h);
     let (wi, hi) = (w as i64 - 1, h as i64 - 1);
+    // (on the graphics card when there is one: the same sums)
+    let mut on_card = vec![0.0f32; w * h];
+    if crate::gpu::blur(&p.v, &mut on_card, w, h, 1, &k, crate::gpu::Edge::Clamp) {
+        return Plane { w, h, v: on_card };
+    }
+    drop(on_card);
 
     let mut tmp = vec![0.0f32; w * h];
     tmp.par_chunks_mut(w).enumerate().for_each(|(y, row_out)| {
@@ -781,6 +787,12 @@ fn nl_means(p: &Plane, h: f32, a: usize, s: usize) -> Plane {
     }
     let exp_lut = neg_exp_lut();
     let inv_h2 = 1.0 / (2.0 * h * h).max(1e-3); // h is about the spread of the noise to be taken away
+    // (on the graphics card when there is one: the same steps, with the same table for the weights)
+    let mut on_card = vec![0.0f32; w * hh];
+    if crate::gpu::nl_means(&p.v, &mut on_card, w, hh, inv_h2, a, s, crate::gpu::ExpTable { table: &exp_lut[..], scale: EXP_LUT_SCALE, max: EXP_LUT_MAX }) {
+        return Plane { w, h: hh, v: on_card };
+    }
+    drop(on_card);
     let n = w * hh;
     let (wi, hi) = (w as i64 - 1, hh as i64 - 1);
     let mut acc = vec![0.0f32; n];
@@ -913,6 +925,13 @@ fn bilateral(p: &Plane, sigma_s: f32, sigma_r: f32, reference: &Plane) -> Plane 
             })
         })
         .collect();
+    // (on the graphics card when there is one: the same taps in the same order, with the same table for the weights)
+    let taps: Vec<(i32, i32, f32)> = sp_w.iter().map(|&(dx, dy, _, sw)| (dx as i32, dy as i32, sw)).collect();
+    let mut on_card = vec![0.0f32; w * h];
+    if crate::gpu::bilateral(&p.v, &reference.v, &mut on_card, w, h, &taps, inv_r2, crate::gpu::ExpTable { table: &exp_lut[..], scale: EXP_LUT_SCALE, max: EXP_LUT_MAX }) {
+        return Plane { w, h, v: on_card };
+    }
+    drop(on_card);
     let (wi, hi) = (w as i64 - 1, h as i64 - 1);
     let mut out = vec![0.0f32; w * h];
     out.par_chunks_mut(w).enumerate().for_each(|(y, row_out)| {
@@ -966,14 +985,20 @@ fn smooth_along_edges(p: &Plane, reach: f32, passes: usize) -> Plane {
     if w == 0 || h == 0 {
         return p.clone();
     }
-    let mut cur = p.v.clone();
-    let mut next = vec![0.0f32; w * h];
     let sigma = (reach / 2.0).max(0.5);
     let taps = reach.ceil().max(1.0) as i64;
     let tap_weights: Vec<(f32, f32)> = (-taps..=taps)
         .map(|t| (t as f32, (-((t * t) as f32) / (2.0 * sigma * sigma)).exp()))
         .collect();
     let inv_ws: f32 = 1.0 / tap_weights.iter().map(|&(_, wgt)| wgt).sum::<f32>();
+    // (on the graphics card when there is one: the same steps)
+    let mut on_card = vec![0.0f32; w * h];
+    if crate::gpu::smooth_along_edges(&p.v, &mut on_card, w, h, &tap_weights, inv_ws, passes) {
+        return Plane { w, h, v: on_card };
+    }
+    drop(on_card);
+    let mut cur = p.v.clone();
+    let mut next = vec![0.0f32; w * h];
     let (wi, hi) = (w as i64 - 1, h as i64 - 1);
     let max_x = (w as f32 - 2.0).max(0.0);
     let max_y = (h as f32 - 2.0).max(0.0);
@@ -1059,8 +1084,8 @@ fn antialias_plane(p: &Plane, o: &AntiAlias) -> Plane {
 // ------------------------------------------------------------------------------------------------------------------------- driver
 const LUMA: [f32; 3] = [0.2126, 0.7152, 0.0722];
 
-/// Runs `f` on the planes chosen by `target`, limits the result with the mask (a given `forced` mask replaces the computed one) and puts it
-/// back into the picture.
+/// Runs `f` on the planes chosen by `target`, limits the result with the mask and puts it back into the
+/// picture.
 fn run(src: &Img, target: Target, mask: &Mask, f: &(dyn Fn(&Plane) -> Plane + Sync)) -> Img {
     let (w, h) = (src.w, src.h);
     if w == 0 || h == 0 {

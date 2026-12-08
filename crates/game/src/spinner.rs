@@ -80,11 +80,13 @@ impl SpinnerInfo {
         (n, n * 1000, n == self.max_bonus && n > 0)
     }
 
+    /// What the RPM counter shows while the spinner runs: always 727, whatever the autoplay's real speed (`rps`). The owner's
+    /// choice: keep it.
     pub fn rpm(&self, t: f32) -> f32 {
         if t < self.start || t > self.end {
             0.0
         } else {
-            self.rps * 60.0
+            727.0
         }
     }
 

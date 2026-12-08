@@ -84,11 +84,15 @@ impl Skin {
             "argon-pro" | "argon pro" | "argonpro" => return Ok(Skin::argon(true)),
             _ => {}
         }
-        let root = if path.is_dir() {
+        // a skin of osu!lazer's database (`realm::skin_path`) is read where lazer keeps its files, or from its copy once it is copied out
+        let lazer = crate::realm::skin_files(path);
+        let root = if let Some(f) = &lazer {
+            f.root().to_path_buf()
+        } else if path.is_dir() {
             path.to_path_buf()
         } else {
             let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "skin".into());
-            let dest = std::env::temp_dir().join("skinstudio").join("skins").join(stem);
+            let dest = crate::work_dir().join("skins").join(stem);
             let stamp = dest.join(".extracted");
             let src_time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
             let fresh = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok().zip(src_time).is_some_and(|(a, b)| a >= b);
@@ -112,8 +116,14 @@ impl Skin {
             }
             root
         };
-        let mut files = HashMap::new();
-        index(&root, &root, &mut files);
+        let files = match lazer {
+            Some(crate::realm::Files::Lazer(_, f)) => (*f).clone(),
+            _ => {
+                let mut files = HashMap::new();
+                index(&root, &root, &mut files);
+                files
+            }
+        };
         let ini = files.get("skin.ini").and_then(|p| std::fs::read(p).ok()).map(|b| Ini::parse(&String::from_utf8_lossy(&b))).unwrap_or_default();
         let name = ini.get("general", "name").map(|s| s.to_string()).unwrap_or_else(|| root.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default());
         let mut fallbacks = Vec::new();

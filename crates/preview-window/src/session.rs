@@ -1,5 +1,4 @@
-//! A playing map: the scene, its skin sheet, the music and hit sounds, and the clock. It owns no window, so the same
-//! code drives the full-speed preview window and the viewer inside the editor.
+//! A playing map: the scene, its skin sheet, the music and hit sounds, and the clock. It owns no window: the studio draws it.
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -9,14 +8,6 @@ use game::beatmap::Beatmap;
 use game::scene::{FollowFrames, Frame, Scene};
 use game::skin::{self, Rect, Sheet, Skin};
 use preview::game_renderer::GameRenderer;
-
-/// A title for the window while the map is still loading.
-pub fn peek_title(p: &std::path::Path) -> String {
-    p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "preview".into())
-}
-
-/// The playfield plus margins, in osu! pixels.
-pub const VIEW: (f32, f32) = (640.0, 480.0);
 
 pub struct Sample {
     channels: rodio::ChannelCount,
@@ -64,6 +55,12 @@ impl<S: rodio::Source<Item = f32>> rodio::Source for CountSrc<S> {
 const FADE_IN: f32 = 0.45;
 const FADE_OUT: f32 = 0.3;
 
+/// The fixed offset osu!lazer adds to its clock on this platform (`FramedBeatmapClock.updatePlatformOffset`): on Windows its base
+/// offset (15 ms, "audio timings with newer BASS versions don't match stable") and that of its WASAPI audio mode, the default since
+/// May 2026 (-25 ms); nothing elsewhere. With it (and the automatic offset off), the music offset here means what lazer's Audio
+/// offset means.
+pub const LAZER_PLATFORM_OFFSET: f32 = if cfg!(windows) { 15.0 - 25.0 } else { 0.0 };
+
 /// How loud the music and the hit sounds are, each against the volume (0 to 1), and whether the map's own hit sound volumes (from
 /// its timing points and objects) are followed or every hit sound plays at full volume.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -102,7 +99,10 @@ struct Audio {
     /// Samples per second of the music (rate x channels).
     per_sec: f64,
     sink: rodio::MixerDeviceSink,
-    player: rodio::Player,
+    player: std::sync::Arc<rodio::Player>,
+    /// Seeks of the music go to a thread of their own (the seeker, in `open_audio`): a seek waits for the audio thread to take it, about one audio
+    /// period (10 ms here), which held up the frame on every move of the seek bar.
+    seek_tx: std::sync::mpsc::Sender<Duration>,
     samples: std::collections::HashMap<String, Sample>,
     volume: f32,
     mix: Mix,
@@ -234,7 +234,7 @@ impl Audio {
         }
         self.count.store((ms as f64 / 1000.0 * self.per_sec) as u64, std::sync::atomic::Ordering::Relaxed);
         self.ignore_until = std::time::Instant::now() + Duration::from_millis(250);
-        let _ = self.player.try_seek(Duration::from_secs_f32(ms / 1000.0 / self.speed.max(0.05)));
+        let _ = self.seek_tx.send(Duration::from_secs_f32(ms / 1000.0 / self.speed.max(0.05)));
     }
 
     fn seek_events(&mut self, t: f32) {
@@ -243,18 +243,16 @@ impl Audio {
     }
 }
 
-/// Decode every sample the map can use. With `map_dir` (the map's own hitsounds turned on) the samples in the beatmap folder win over
+/// Decode every sample the map can use. With `map` (the map's own hitsounds turned on) the samples in the beatmap folder win over
 /// the skin, as in the game; without it only the skins are used.
-pub fn load_samples(map_dir: Option<&std::path::Path>, skins: &[&Skin], events: &[game::hitsound::HitEvent], loops: &[game::hitsound::LoopEvent]) -> std::collections::HashMap<String, Sample> {
+pub fn load_samples(map: Option<&Beatmap>, skins: &[&Skin], events: &[game::hitsound::HitEvent], loops: &[game::hitsound::LoopEvent]) -> std::collections::HashMap<String, Sample> {
     let mut in_map: std::collections::HashMap<String, PathBuf> = Default::default();
-    if let Some(rd) = map_dir.and_then(|d| std::fs::read_dir(d).ok()) {
-        for e in rd.flatten() {
-            let p = e.path();
-            let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if matches!(ext.as_str(), "wav" | "ogg" | "mp3") {
-                if let Some(stem) = p.file_stem() {
-                    in_map.insert(stem.to_string_lossy().to_lowercase(), p.clone());
-                }
+    for (name, p) in map.map(Beatmap::top_files).unwrap_or_default() {
+        let n = std::path::Path::new(&name);
+        let ext = n.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if matches!(ext.as_str(), "wav" | "ogg" | "mp3") {
+            if let Some(stem) = n.file_stem() {
+                in_map.insert(stem.to_string_lossy().to_lowercase(), p);
             }
         }
     }
@@ -292,7 +290,19 @@ fn open_audio(map: &Beatmap, samples: std::collections::HashMap<String, Sample>,
             eprintln!("audio: seek failed ({e:?})");
         }
     }
-    let mut a = Audio { path: path.clone(), speed: 1.0, born: std::time::Instant::now(), fade_out: None, gain: 0.0, ignore_until: std::time::Instant::now(), count, per_sec, sink, player, samples, volume, mix, events, next_event: 0, loops, active: None };
+    let player = std::sync::Arc::new(player);
+    let (seek_tx, seek_rx) = std::sync::mpsc::channel::<Duration>();
+    let p = player.clone();
+    // the seeker: the newest seek asked for (those that came in while one was being done are skipped); it ends with the music
+    std::thread::spawn(move || {
+        while let Ok(mut to) = seek_rx.recv() {
+            while let Ok(newer) = seek_rx.try_recv() {
+                to = newer;
+            }
+            let _ = p.try_seek(to);
+        }
+    });
+    let mut a = Audio { path: path.clone(), speed: 1.0, born: std::time::Instant::now(), fade_out: None, gain: 0.0, ignore_until: std::time::Instant::now(), count, per_sec, sink, player, seek_tx, samples, volume, mix, events, next_event: 0, loops, active: None };
     a.set_volume(volume);
     a.seek_events(start_ms);
     // held until the session is shown (`Session::start`)
@@ -363,10 +373,13 @@ pub struct SessionConfig {
     /// Of the map's own beatmap skin: its colors (combo colors, SliderBorder, SliderTrackOverride), and the hitsounds in its folder.
     pub map_colors: bool,
     pub map_hitsounds: bool,
-    /// Experimental: work out from the music how far the map's timing is off, and add that to `offset_ms` (see `sync`).
+    /// Experimental: line the song up with the map from the music itself, with `offset_ms` as a nudge on top (see `sync`).
     pub auto_offset: bool,
     /// The map's star rating (no mods), when the library knows it; shown in the info line.
     pub stars: Option<f32>,
+    /// What osu!lazer adds to its clock for this map (minus the set's online offset, plus the player's own offset of it in lazer), when
+    /// the library knows the map; see `Session::offset_at`.
+    pub map_offset_ms: f32,
     /// How loud the music and the hit sounds are against the volume, and whether the map's hit sound volumes are followed.
     pub mix: Mix,
 }
@@ -418,7 +431,7 @@ pub fn prepare(cfg: SessionConfig, ss: f32) -> Result<Prepared, String> {
         if let Some(s) = sound_skin.as_deref() {
             sound_skins.push(s);
         }
-        load_samples(cfg.map_hitsounds.then_some(map.dir.as_path()), &sound_skins, &events, &loops)
+        load_samples(cfg.map_hitsounds.then_some(&map), &sound_skins, &events, &loops)
     } else {
         Default::default()
     };
@@ -471,6 +484,8 @@ pub struct Session {
     auto: Option<Arc<std::sync::OnceLock<Option<crate::sync::Offsets>>>>,
     speed: f32,
     stars: Option<f32>,
+    /// osu!lazer's offset for the map (`SessionConfig::map_offset_ms`), shown in the Gameplay tab.
+    pub map_offset_ms: f32,
     pub info: String,
     pub sprites: usize,
     pub sliders: usize,
@@ -497,7 +512,8 @@ impl Session {
         let n_samples = samples.len();
         let (n_events, n_loops) = (events.len(), loops.len());
         let clock0 = cfg.resume.map(|(c, _)| c.clamp(start_ms, end_ms)).unwrap_or(start_ms);
-        let audio = if cfg.audio { open_audio(&map, samples, events, loops, (clock0 - cfg.offset_ms).max(0.0), cfg.volume, cfg.mix) } else { None };
+        let fixed = if cfg.auto_offset && cfg.audio { cfg.offset_ms + crate::sync::TYPICAL } else { LAZER_PLATFORM_OFFSET + cfg.map_offset_ms + cfg.offset_ms };
+        let audio = if cfg.audio { open_audio(&map, samples, events, loops, (clock0 - fixed).max(0.0), cfg.volume, cfg.mix) } else { None };
         let mut audio = audio;
         if let Some(a) = &mut audio {
             a.player.set_speed(cfg.speed.clamp(0.05, 4.0));
@@ -514,7 +530,7 @@ impl Session {
             });
             cell
         });
-        Session { map_path: cfg.map.clone(), raw_map, map, skin, scene, base, renderer, frame: Frame::default(), audio, follow: cfg.follow.clone(), built_ss: ss, clock_ms: clock0, start_ms, end_ms, ended: false, playing: cfg.resume.map(|(_, p)| p).unwrap_or(true), offset_ms: cfg.offset_ms, auto, speed: cfg.speed.clamp(0.05, 4.0), stars: cfg.stars, info, sprites: 0, sliders: 0 }
+        Session { map_path: cfg.map.clone(), raw_map, map, skin, scene, base, renderer, frame: Frame::default(), audio, follow: cfg.follow.clone(), built_ss: ss, clock_ms: clock0, start_ms, end_ms, ended: false, playing: cfg.resume.map(|(_, p)| p).unwrap_or(true), offset_ms: cfg.offset_ms, auto, speed: cfg.speed.clamp(0.05, 4.0), stars: cfg.stars, map_offset_ms: cfg.map_offset_ms, info, sprites: 0, sliders: 0 }
     }
 
     /// The session is on screen: its music starts (easing in) if it is playing.
@@ -544,17 +560,27 @@ impl Session {
         }
     }
 
-    /// The music of a session that has been replaced, easing out (keep calling `Fading::tick` until it says it is done).
-    pub fn into_fading(mut self) -> Option<Fading> {
+    /// The music of a session that is being replaced, to ease out (keep calling `Fading::tick` until it says it is done); what is
+    /// left of the session can then be dropped anywhere.
+    pub fn take_fading(&mut self) -> Option<Fading> {
         self.fade_out();
         let mut a = self.audio.take()?;
         a.stop_loops();
         Some(Fading(a))
     }
 
+    /// Whether this session was built with (or last given) these follow point frames.
+    pub fn follows(&self, atlas: &Option<Arc<Atlas>>) -> bool {
+        match (&self.follow, atlas) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+
     /// Whether both sessions play the same difficulty.
     pub fn map_path_eq(&self, other: &Session) -> bool {
-        self.map.dir == other.map.dir && self.map.title == other.map.title && self.map.version == other.map.version
+        self.map.files.root() == other.map.files.root() && self.map.title == other.map.title && self.map.version == other.map.version
     }
 
     pub fn queue(&self) -> &wgpu::Queue {
@@ -621,10 +647,17 @@ impl Session {
     pub fn scale(&self) -> f32 {
         self.renderer.scale
     }
-    /// The offset of the music at map time `t`: the music offset, and the automatic one when it is on.
+    /// The offset of the music at map time `t`. With the automatic offset on, it lines the song up with the map by itself (the hit
+    /// sounds on its beats, `sync::Offsets::at`), and the music offset only nudges that: lazer's offsets are for
+    /// playing (input and display latency), and here the hit sounds and the song come out of the same speakers. With it off, as
+    /// osu!lazer puts its clock together (`FramedBeatmapClock`): its fixed offset for the platform (`LAZER_PLATFORM_OFFSET`), the
+    /// map's (minus the online offset, plus the player's own of it in lazer), and the music offset as lazer's Audio offset.
     fn offset_at(&self, t: f32) -> f32 {
-        // (while the song is still being listened to, and when it cannot be told, the usual offset)
-        self.offset_ms + self.auto.as_ref().map_or(0.0, |a| a.get().and_then(|o| o.as_ref()).map_or(crate::sync::TYPICAL, |o| o.at(t)))
+        match &self.auto {
+            // (while the song is still being listened to, or when it cannot be told, the usual)
+            Some(a) => self.offset_ms + a.get().and_then(|o| o.as_ref()).map_or(crate::sync::TYPICAL, |o| o.at(t)),
+            None => LAZER_PLATFORM_OFFSET + self.map_offset_ms + self.offset_ms,
+        }
     }
 
     /// What the automatic offset found, for the interface (`None` when it is off).
@@ -826,4 +859,3 @@ fn format_info(map: &Beatmap, skin: &Skin, stars: Option<f32>) -> String {
     let stars = stars.filter(|s| *s > 0.0).map(|s| format!("{s:.2}★ · ")).unwrap_or_default();
     format!("{} [{}]\n{stars}CS {} · AR {} · {}", map.title, map.version, cs, ar, skin.name)
 }
-

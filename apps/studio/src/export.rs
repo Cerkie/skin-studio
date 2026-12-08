@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use egui::{Align2, Color32, CornerRadius, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 
-use crate::studio::{PickKind, Studio};
+use crate::studio::{How, PickKind, Studio};
 use crate::theme::{self as th, pal::*, Kind};
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -242,7 +242,7 @@ fn places(ui: &mut Ui, st: &mut Studio, w: f32) {
     }
     ui.add_space(8.0);
     if th::button_fixed(ui, 200.0, "Choose another folder...", Kind::Dark, true).clicked() {
-        st.pick(PickKind::ExportDir);
+        st.pick(PickKind::ExportDir, How::Folder);
     }
 }
 
@@ -277,7 +277,7 @@ pub fn window(root: &mut Ui, st: &mut Studio) {
         ui.set_width(w);
         ui.spacing_mut().item_spacing = Vec2::ZERO;
         let frames = st.frames.len();
-        let fps = crate::state::fmt_num(&st.settings["fps"]);
+        let fps = crate::state::fmt_num(st.settings.fps as f64);
         let (title, what_line) = match what {
             What::Followpoints => ("Export followpoints", format!("{frames} frames at {fps} fps, saved as followpoint-0.png to followpoint-{}.png", frames.saturating_sub(1))),
             What::Skin => ("Export skin", format!("{} files, {}, packed into one .osk", st.export.pack.0, megabytes(st.export.pack.1))),
@@ -293,14 +293,14 @@ pub fn window(root: &mut Ui, st: &mut Studio) {
         match what {
             What::Followpoints => {
                 caption(ui, w, "Sizes");
-                let cur = st.settings["export"].as_str().unwrap_or("both").to_string();
+                let cur = st.settings.export.clone();
                 let (row, _) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::hover());
                 let gap = 8.0;
                 let pw = (w - gap * 2.0) / 3.0;
                 for (k, (key, label, tip)) in [("1x", "1x", "followpoint-N.png only"), ("2x", "@2x", "followpoint-N@2x.png only"), ("both", "Both", "followpoint-N.png and followpoint-N@2x.png")].into_iter().enumerate() {
                     let r = Rect::from_min_size(Pos2::new(row.left() + k as f32 * (pw + gap), row.top()), Vec2::new(pw, 32.0));
                     if th::pill(ui, r, &format!("exp-size-{k}"), label, cur == key, true, tip) {
-                        st.set_field("export", key);
+                        st.edit(|s| s.export = key.to_string());
                     }
                 }
                 ui.add_space(18.0);
@@ -322,24 +322,16 @@ pub fn window(root: &mut Ui, st: &mut Studio) {
         caption(ui, w, "Options");
         rows(ui, w, |ui| match what {
             What::Followpoints => {
-                if th::switch_row(ui, "exp-clean", "Remove the frames an earlier, longer animation left", &mut st.cfg.export_clean) {
-                    st.cfg.save();
-                }
+                th::switch_row(ui, "exp-clean", "Remove the frames an earlier, longer animation left", &mut st.cfg.export_clean);
                 // (only a folder with a skin.ini has a frame rate to set)
-                if has_ini && th::switch_row(ui, "exp-fps", &format!("Write AnimationFramerate: {fps} into skin.ini"), &mut st.cfg.export_set_fps) {
-                    st.cfg.save();
+                if has_ini {
+                    th::switch_row(ui, "exp-fps", &format!("Write AnimationFramerate: {fps} into skin.ini"), &mut st.cfg.export_set_fps);
                 }
-                if th::switch_row(ui, "exp-open", "Open the folder when done", &mut st.cfg.export_open) {
-                    st.cfg.save();
-                }
+                th::switch_row(ui, "exp-open", "Open the folder when done", &mut st.cfg.export_open);
             }
             What::Skin => {
-                if th::switch_row(ui, "exp-osk-import", "Open it in osu! when done (imports the skin)", &mut st.cfg.osk_import) {
-                    st.cfg.save();
-                }
-                if th::switch_row(ui, "exp-open", "Open the folder when done", &mut st.cfg.export_open) {
-                    st.cfg.save();
-                }
+                th::switch_row(ui, "exp-osk-import", "Open it in osu! when done (imports the skin)", &mut st.cfg.osk_import);
+                th::switch_row(ui, "exp-open", "Open the folder when done", &mut st.cfg.export_open);
             }
         });
         ui.add_space(6.0);
@@ -347,7 +339,7 @@ pub fn window(root: &mut Ui, st: &mut Studio) {
         // ---- what will happen, and the two buttons
         let summary = match what {
             What::Followpoints => {
-                let sizes = if st.settings["export"].as_str().unwrap_or("both") == "both" { 2 } else { 1 };
+                let sizes = if st.settings.export == "both" { 2 } else { 1 };
                 let mut s = format!("Writes {} images.", frames * sizes);
                 if existing > 0 {
                     s += &if st.cfg.export_clean { format!(" The {existing} followpoint images in the folder now are replaced.") } else { format!(" Replaces those of the {existing} followpoint images in the folder that have the same names.") };

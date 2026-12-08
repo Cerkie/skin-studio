@@ -115,7 +115,7 @@ pub fn preset(name: &str, scale: usize) -> Option<Sprite> {
         }
         "Ring" => raster(26, 26, scale, |x, y| {
             let d = ((x - 13.0).powi(2) + (y - 13.0).powi(2)).sqrt();
-            d <= 11.0 && d >= 9.0
+            (9.0..=11.0).contains(&d)
         }),
         "Spark (glow dot)" => {
             let n = 64 * scale;

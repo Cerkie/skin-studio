@@ -175,34 +175,6 @@ pub enum CreatorAction {
     PickFont(usize),
 }
 
-fn c_slider(ui: &mut Ui, id: &str, label: &str, v: &mut f32, min: f32, max: f32, def: f32, show: impl Fn(f32) -> String) -> bool {
-    let range = (max - min).max(1e-6);
-    let step = if range >= 20.0 { 1.0 } else if range >= 5.0 { 0.5 } else if range >= 2.0 { 0.1 } else { 0.01 };
-    let mut f = ((*v - min) / range).clamp(0.0, 1.0);
-    let df = ((def - min) / range).clamp(0.0, 1.0);
-    let (moved, typed) = th::slider_row_def(ui, id, label, &show(*v), &mut f, step / range, Some(df));
-    let mut ch = false;
-    if moved {
-        let x = (((min + f * range) / step).round() * step * 1e5).round() / 1e5;
-        let x = x.clamp(min, max);
-        if (x - *v).abs() > 1e-6 {
-            *v = x;
-            ch = true;
-        }
-    }
-    if let Some(txt) = typed {
-        let cleaned: String = txt.trim().chars().take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | ',')).collect();
-        if let Ok(x) = cleaned.replace(',', ".").parse::<f32>() {
-            let x = x.clamp(min, max);
-            if (x - *v).abs() > 1e-6 {
-                *v = x;
-                ch = true;
-            }
-        }
-    }
-    ch
-}
-
 fn color_field(ui: &mut Ui, bufs: &mut HashMap<String, String>, id: &str, label: &str, rgb: &mut [f32; 3]) -> bool {
     let u = [(rgb[0] * 255.0).round().clamp(0.0, 255.0) as u8, (rgb[1] * 255.0).round().clamp(0.0, 255.0) as u8, (rgb[2] * 255.0).round().clamp(0.0, 255.0) as u8];
     let cur_hex = format!("#{:02x}{:02x}{:02x}", u[0], u[1], u[2]);
@@ -268,7 +240,7 @@ pub fn draw_panel(ui: &mut Ui, cr: &mut CreatorState, skin_dir: Option<&Path>) -
     if let ElementKind::Number(d) = cr.doc.kind {
         // the ten combo numbers share one template: the digit is changed in the name and in the text
         let mut f = d as f32;
-        if c_slider(ui, "cr-digit", "Digit", &mut f, 0.0, 9.0, 1.0, |v| format!("{v:.0}")) {
+        if th::slider(ui, "cr-digit", "Digit", &mut f, 0.0, 9.0, Some(1.0), |v| format!("{v:.0}")) {
             let nd = f.round().clamp(0.0, 9.0) as u8;
             let (old, new) = (d.to_string(), nd.to_string());
             cr.doc.kind = ElementKind::Number(nd);
@@ -301,7 +273,7 @@ pub fn draw_panel(ui: &mut Ui, cr: &mut CreatorState, skin_dir: Option<&Path>) -
         action = CreatorAction::PreviewInGame;
     }
     if skin_dir.is_none() {
-        th::note(ui, "Open a skin folder or .osk on the Pictures page to save directly into it, or send the element to Edits to save anywhere.");
+        th::note(ui, "Open a skin folder or .osk on the Elements page to save directly into it, or send the element to Edits to save anywhere.");
     }
     if th::button_wide(ui, "Send to Edits tab", Kind::Dark, true).on_hover_text("Open the rendered @2x image in Edits to stack Deband, Blur, Sharpen, or Save as").clicked() {
         action = CreatorAction::SendToEdits;
@@ -495,54 +467,54 @@ fn layer_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, l: &mut Layer
     // Shape controls
     match &mut l.shape {
         Shape::Disc { radius } => {
-            ch |= c_slider(ui, &format!("csd{i}"), "Radius", radius, 1.0, max_r, 96.0, |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("csd{i}"), "Radius", radius, 1.0, max_r, Some(96.0), |v| format!("{v:.1} px"));
         }
         Shape::Ring { radius, thickness } => {
-            ch |= c_slider(ui, &format!("csr{i}"), "Radius", radius, 1.0, max_r, 112.0, |v| format!("{v:.1} px"));
-            ch |= c_slider(ui, &format!("cst{i}"), "Thickness", thickness, 1.0, 64.0, 10.0, |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("csr{i}"), "Radius", radius, 1.0, max_r, Some(112.0), |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("cst{i}"), "Thickness", thickness, 1.0, 64.0, Some(10.0), |v| format!("{v:.1} px"));
         }
         Shape::RoundedRect { width, height, corner } => {
-            ch |= c_slider(ui, &format!("csw{i}"), "Width", width, 2.0, max_r * 2.0, 140.0, |v| format!("{v:.0} px"));
-            ch |= c_slider(ui, &format!("csh{i}"), "Height", height, 2.0, max_r * 2.0, 140.0, |v| format!("{v:.0} px"));
-            ch |= c_slider(ui, &format!("csc{i}"), "Corner radius", corner, 0.0, 100.0, 16.0, |v| format!("{v:.0} px"));
+            ch |= th::slider(ui, &format!("csw{i}"), "Width", width, 2.0, max_r * 2.0, Some(140.0), |v| format!("{v:.0} px"));
+            ch |= th::slider(ui, &format!("csh{i}"), "Height", height, 2.0, max_r * 2.0, Some(140.0), |v| format!("{v:.0} px"));
+            ch |= th::slider(ui, &format!("csc{i}"), "Corner radius", corner, 0.0, 100.0, Some(16.0), |v| format!("{v:.0} px"));
         }
         Shape::Polygon { sides, radius, corner } => {
             let mut s = *sides as f32;
-            if c_slider(ui, &format!("csps{i}"), "Sides", &mut s, 3.0, 12.0, 6.0, |v| format!("{:.0}", v)) {
+            if th::slider(ui, &format!("csps{i}"), "Sides", &mut s, 3.0, 12.0, Some(6.0), |v| format!("{:.0}", v)) {
                 *sides = s.round().clamp(3.0, 12.0) as u8;
                 ch = true;
             }
-            ch |= c_slider(ui, &format!("cspr{i}"), "Radius", radius, 2.0, max_r, 80.0, |v| format!("{v:.1} px"));
-            ch |= c_slider(ui, &format!("cspc{i}"), "Corner radius", corner, 0.0, 48.0, 6.0, |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("cspr{i}"), "Radius", radius, 2.0, max_r, Some(80.0), |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("cspc{i}"), "Corner radius", corner, 0.0, 48.0, Some(6.0), |v| format!("{v:.1} px"));
         }
         Shape::Chevron { size, thickness, spread } => {
-            ch |= c_slider(ui, &format!("cscs{i}"), "Length", size, 4.0, max_r, 52.0, |v| format!("{v:.1} px"));
-            ch |= c_slider(ui, &format!("csct{i}"), "Thickness", thickness, 1.0, 48.0, 14.0, |v| format!("{v:.1} px"));
-            ch |= c_slider(ui, &format!("cscw{i}"), "Spread", spread, 4.0, max_r, 44.0, |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("cscs{i}"), "Length", size, 4.0, max_r, Some(52.0), |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("csct{i}"), "Thickness", thickness, 1.0, 48.0, Some(14.0), |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("cscw{i}"), "Spread", spread, 4.0, max_r, Some(44.0), |v| format!("{v:.1} px"));
         }
         Shape::Crosshair { length, thickness, gap } => {
-            ch |= c_slider(ui, &format!("csxl{i}"), "Arm length", length, 1.0, max_r, 18.0, |v| format!("{v:.1} px"));
-            ch |= c_slider(ui, &format!("csxt{i}"), "Thickness", thickness, 1.0, 24.0, 5.0, |v| format!("{v:.1} px"));
-            ch |= c_slider(ui, &format!("csxg{i}"), "Center gap", gap, 0.0, 64.0, 6.0, |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("csxl{i}"), "Arm length", length, 1.0, max_r, Some(18.0), |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("csxt{i}"), "Thickness", thickness, 1.0, 24.0, Some(5.0), |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("csxg{i}"), "Center gap", gap, 0.0, 64.0, Some(6.0), |v| format!("{v:.1} px"));
         }
         Shape::Arc { radius, thickness, start, sweep } => {
-            ch |= c_slider(ui, &format!("csar{i}"), "Radius", radius, 1.0, max_r, 112.0, |v| format!("{v:.1} px"));
-            ch |= c_slider(ui, &format!("csat{i}"), "Thickness", thickness, 1.0, 64.0, 10.0, |v| format!("{v:.1} px"));
-            ch |= c_slider(ui, &format!("csas{i}"), "Starts at", start, -180.0, 180.0, -90.0, |v| format!("{v:+.0}°"));
-            ch |= c_slider(ui, &format!("csaw{i}"), "Length", sweep, 1.0, 360.0, 120.0, |v| format!("{v:.0}°"));
+            ch |= th::slider(ui, &format!("csar{i}"), "Radius", radius, 1.0, max_r, Some(112.0), |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("csat{i}"), "Thickness", thickness, 1.0, 64.0, Some(10.0), |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("csas{i}"), "Starts at", start, -180.0, 180.0, Some(-90.0), |v| format!("{v:+.0}°"));
+            ch |= th::slider(ui, &format!("csaw{i}"), "Length", sweep, 1.0, 360.0, Some(120.0), |v| format!("{v:.0}°"));
         }
         Shape::Star { points, outer, inner } => {
             let mut p = *points as f32;
-            if c_slider(ui, &format!("cstp{i}"), "Points", &mut p, 3.0, 16.0, 5.0, |v| format!("{:.0}", v)) {
+            if th::slider(ui, &format!("cstp{i}"), "Points", &mut p, 3.0, 16.0, Some(5.0), |v| format!("{:.0}", v)) {
                 *points = p.round().clamp(3.0, 16.0) as u8;
                 ch = true;
             }
-            ch |= c_slider(ui, &format!("csto{i}"), "Outer radius", outer, 2.0, max_r, 80.0, |v| format!("{v:.1} px"));
-            ch |= c_slider(ui, &format!("csti{i}"), "Inner radius", inner, 1.0, max_r, 34.0, |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("csto{i}"), "Outer radius", outer, 2.0, max_r, Some(80.0), |v| format!("{v:.1} px"));
+            ch |= th::slider(ui, &format!("csti{i}"), "Inner radius", inner, 1.0, max_r, Some(34.0), |v| format!("{v:.1} px"));
         }
         Shape::Text { text, size, font } => {
             ch |= th::text_row(ui, &format!("cstx{i}"), "Text", text).changed();
-            ch |= c_slider(ui, &format!("csts{i}"), "Size", size, 4.0, max_r * 2.0, 96.0, |v| format!("{v:.0} px"));
+            ch |= th::slider(ui, &format!("csts{i}"), "Size", size, 4.0, max_r * 2.0, Some(96.0), |v| format!("{v:.0} px"));
             let fonts = ["Inter".to_string(), "Rounded digits".to_string(), "Font file...".to_string()];
             if let Some(k) = th::dropdown_row(ui, &format!("cstf{i}"), "Font", font.name(), &fonts) {
                 match k {
@@ -562,20 +534,20 @@ fn layer_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, l: &mut Layer
             if th::button_wide(ui, &format!("Picture: {shown}"), Kind::Dark, true).on_hover_text("Choose a PNG").clicked() {
                 pick = Some(CreatorAction::PickImage(i));
             }
-            ch |= c_slider(ui, &format!("csis{i}"), "Scale", scale, 0.05, 4.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+            ch |= th::slider(ui, &format!("csis{i}"), "Scale", scale, 0.05, 4.0, Some(1.0), |v| format!("{:.0}%", v * 100.0));
         }
     }
 
-    ch |= c_slider(ui, &format!("cop{i}"), "Opacity", &mut l.opacity, 0.0, 1.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+    ch |= th::slider(ui, &format!("cop{i}"), "Opacity", &mut l.opacity, 0.0, 1.0, Some(1.0), |v| format!("{:.0}%", v * 100.0));
     let blends: Vec<String> = BlendMode::ALL.iter().map(|b| b.name().to_string()).collect();
     if let Some(k) = th::dropdown_row(ui, &format!("cbl{i}"), "Blend mode", l.blend.name(), &blends) {
         l.blend = BlendMode::ALL[k];
         ch = true;
     }
-    ch |= c_slider(ui, &format!("cfth{i}"), "Edge softness", &mut l.feather, 0.0, 24.0, 0.0, |v| format!("{v:.1} px"));
-    ch |= c_slider(ui, &format!("crot{i}"), "Rotation", &mut l.rotation, -180.0, 180.0, 0.0, |v| format!("{v:+.0}°"));
-    ch |= c_slider(ui, &format!("cox{i}"), "Offset X", &mut l.offset[0], -128.0, 128.0, 0.0, |v| format!("{v:+.0} px"));
-    ch |= c_slider(ui, &format!("coy{i}"), "Offset Y", &mut l.offset[1], -128.0, 128.0, 0.0, |v| format!("{v:+.0} px"));
+    ch |= th::slider(ui, &format!("cfth{i}"), "Edge softness", &mut l.feather, 0.0, 24.0, Some(0.0), |v| format!("{v:.1} px"));
+    ch |= th::slider(ui, &format!("crot{i}"), "Rotation", &mut l.rotation, -180.0, 180.0, Some(0.0), |v| format!("{v:+.0}°"));
+    ch |= th::slider(ui, &format!("cox{i}"), "Offset X", &mut l.offset[0], -128.0, 128.0, Some(0.0), |v| format!("{v:+.0} px"));
+    ch |= th::slider(ui, &format!("coy{i}"), "Offset Y", &mut l.offset[1], -128.0, 128.0, Some(0.0), |v| format!("{v:+.0} px"));
 
     // Fill style
     let fill_kinds = ["Solid".to_string(), "Radial gradient".to_string(), "Linear gradient".to_string()];
@@ -596,26 +568,26 @@ fn layer_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, l: &mut Layer
         }
         FillStyle::Radial { inner, inner_a, outer, outer_a, power } => {
             ch |= color_field(ui, bufs, &format!("cfri{i}"), "Inner color", inner);
-            ch |= c_slider(ui, &format!("cfria{i}"), "Inner alpha", inner_a, 0.0, 1.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+            ch |= th::slider(ui, &format!("cfria{i}"), "Inner alpha", inner_a, 0.0, 1.0, Some(1.0), |v| format!("{:.0}%", v * 100.0));
             ch |= color_field(ui, bufs, &format!("cfro{i}"), "Outer color", outer);
-            ch |= c_slider(ui, &format!("cfroa{i}"), "Outer alpha", outer_a, 0.0, 1.0, 0.9, |v| format!("{:.0}%", v * 100.0));
-            ch |= c_slider(ui, &format!("cfrp{i}"), "Gradient curve", power, 0.2, 4.0, 1.4, |v| format!("{v:.2}"));
+            ch |= th::slider(ui, &format!("cfroa{i}"), "Outer alpha", outer_a, 0.0, 1.0, Some(0.9), |v| format!("{:.0}%", v * 100.0));
+            ch |= th::slider(ui, &format!("cfrp{i}"), "Gradient curve", power, 0.2, 4.0, Some(1.4), |v| format!("{v:.2}"));
         }
         FillStyle::Linear { top, top_a, bottom, bottom_a, angle } => {
             ch |= color_field(ui, bufs, &format!("cflt{i}"), "Start color", top);
-            ch |= c_slider(ui, &format!("cflta{i}"), "Start alpha", top_a, 0.0, 1.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+            ch |= th::slider(ui, &format!("cflta{i}"), "Start alpha", top_a, 0.0, 1.0, Some(1.0), |v| format!("{:.0}%", v * 100.0));
             ch |= color_field(ui, bufs, &format!("cflb{i}"), "End color", bottom);
-            ch |= c_slider(ui, &format!("cflba{i}"), "End alpha", bottom_a, 0.0, 1.0, 1.0, |v| format!("{:.0}%", v * 100.0));
-            ch |= c_slider(ui, &format!("cfla{i}"), "Gradient angle", angle, 0.0, 360.0, 90.0, |v| format!("{v:.0}°"));
+            ch |= th::slider(ui, &format!("cflba{i}"), "End alpha", bottom_a, 0.0, 1.0, Some(1.0), |v| format!("{:.0}%", v * 100.0));
+            ch |= th::slider(ui, &format!("cfla{i}"), "Gradient angle", angle, 0.0, 360.0, Some(90.0), |v| format!("{v:.0}°"));
         }
     }
 
     // Stroke
     ch |= th::switch_row(ui, &format!("cske{i}"), "Stroke", &mut l.stroke.enabled);
     if l.stroke.enabled {
-        ch |= c_slider(ui, &format!("cskw{i}"), "Stroke width", &mut l.stroke.width, 0.5, 32.0, 4.0, |v| format!("{v:.1} px"));
+        ch |= th::slider(ui, &format!("cskw{i}"), "Stroke width", &mut l.stroke.width, 0.5, 32.0, Some(4.0), |v| format!("{v:.1} px"));
         ch |= color_field(ui, bufs, &format!("cskc{i}"), "Stroke color", &mut l.stroke.color);
-        ch |= c_slider(ui, &format!("csko{i}"), "Stroke opacity", &mut l.stroke.opacity, 0.0, 1.0, 1.0, |v| format!("{:.0}%", v * 100.0));
+        ch |= th::slider(ui, &format!("csko{i}"), "Stroke opacity", &mut l.stroke.opacity, 0.0, 1.0, Some(1.0), |v| format!("{:.0}%", v * 100.0));
         let aligns: Vec<String> = StrokeAlign::ALL.iter().map(|a| a.name().to_string()).collect();
         if let Some(k) = th::dropdown_row(ui, &format!("cska{i}"), "Stroke alignment", l.stroke.align.name(), &aligns) {
             l.stroke.align = StrokeAlign::ALL[k];
@@ -628,9 +600,9 @@ fn layer_controls(ui: &mut Ui, bufs: &mut HashMap<String, String>, l: &mut Layer
     if l.glow.enabled {
         let GlowStyle { radius, color, intensity, inner, .. } = &mut l.glow;
         ch |= th::switch_row(ui, &format!("cgli{i}"), "Inner glow (off: outer)", inner);
-        ch |= c_slider(ui, &format!("cglr{i}"), "Glow radius", radius, 1.0, 64.0, 16.0, |v| format!("{v:.0} px"));
+        ch |= th::slider(ui, &format!("cglr{i}"), "Glow radius", radius, 1.0, 64.0, Some(16.0), |v| format!("{v:.0} px"));
         ch |= color_field(ui, bufs, &format!("cglc{i}"), "Glow color", color);
-        ch |= c_slider(ui, &format!("cgls{i}"), "Glow intensity", intensity, 0.0, 1.5, 0.6, |v| format!("{:.0}%", v * 100.0));
+        ch |= th::slider(ui, &format!("cgls{i}"), "Glow intensity", intensity, 0.0, 1.5, Some(0.6), |v| format!("{:.0}%", v * 100.0));
     }
     (ch, pick)
 }

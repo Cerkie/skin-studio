@@ -7,7 +7,7 @@ use egui::ViewportId;
 use preview_window::session::{Fading, Session};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{StartCause, WindowEvent};
+use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::window::{Window, WindowId};
 
@@ -27,7 +27,7 @@ struct Wheel {
 impl Wheel {
     /// The factor for the next notch, `gap` seconds after the previous one (`None`: the first), turned in direction `dir`.
     fn next(&mut self, gap: Option<f32>, dir: i32) -> f32 {
-        if gap.map_or(true, |g| g > 0.16) || dir != self.dir {
+        if gap.is_none_or(|g| g > 0.16) || dir != self.dir {
             self.streak = 0;
         } else {
             self.streak = (self.streak + 1).min(60);
@@ -64,6 +64,8 @@ struct Live {
     cs_ar_seen: (f32, f32),
     fps_count: u32,
     fps_since: Instant,
+    /// The usual length of a frame (an average that follows the display's refresh), for telling a hitch from a normal frame.
+    frame_avg_ms: f32,
     /// The skin editor was open on the last frame, and the gameplay was playing when it was opened.
     was_in_skin: bool,
     resume_after_skin: bool,
@@ -83,6 +85,35 @@ impl App {
 
 /// When the app started, for the times in the slow-frame log.
 static APP_START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+
+type Gpu = (wgpu::Surface<'static>, wgpu::Adapter, wgpu::Device, wgpu::Queue);
+
+/// The graphics to draw with: the card `prefer`red (the more powerful one, unless the Settings menu says otherwise), else the
+/// other, else OpenGL (an older driver), else the system's software renderer (WARP on Windows: slow, but it draws). The device asks
+/// for all the card has and, when that is refused, for the least that is enough.
+fn open_gpu(window: &Arc<Window>, prefer: wgpu::PowerPreference) -> Result<Gpu, String> {
+    let other = if prefer == wgpu::PowerPreference::HighPerformance { wgpu::PowerPreference::LowPower } else { wgpu::PowerPreference::HighPerformance };
+    let tries = [(wgpu::Backends::PRIMARY, prefer, false), (wgpu::Backends::PRIMARY, other, false), (wgpu::Backends::GL, prefer, false), (wgpu::Backends::all(), prefer, true)];
+    let mut last = String::from("no graphics adapter was found");
+    for (backends, power, software) in tries {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends, ..wgpu::InstanceDescriptor::new_without_display_handle() });
+        let Ok(surface) = instance.create_surface(window.clone()) else { continue };
+        let opts = wgpu::RequestAdapterOptions { power_preference: power, compatible_surface: Some(&surface), force_fallback_adapter: software, ..Default::default() };
+        let adapter = match pollster::block_on(instance.request_adapter(&opts)) {
+            Ok(a) => a,
+            Err(e) => {
+                last = e.to_string();
+                continue;
+            }
+        };
+        let ask = |limits: wgpu::Limits| pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() }));
+        match ask(adapter.limits()).or_else(|_| ask(wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()))) {
+            Ok((device, queue)) => return Ok((surface, adapter, device, queue)),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(last)
+}
 
 fn wait_for_refresh() {
     #[cfg(windows)]
@@ -124,14 +155,6 @@ pub fn next_ui_size(current: f32, up: bool) -> f32 {
 }
 
 impl ApplicationHandler for App {
-    fn new_events(&mut self, _el: &ActiveEventLoop, cause: StartCause) {
-        if matches!(cause, StartCause::ResumeTimeReached { .. }) {
-            if let Some(l) = &self.live {
-                l.window.request_redraw();
-            }
-        }
-    }
-
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.live.is_some() {
             return;
@@ -154,10 +177,17 @@ impl ApplicationHandler for App {
             attrs = attrs.with_window_icon(Some(icon));
         }
         let window = Arc::new(el.create_window(attrs).expect("window"));
-        let instance = wgpu::Instance::default();
-        let surface = instance.create_surface(window.clone()).expect("surface");
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, compatible_surface: Some(&surface), ..Default::default() })).expect("adapter");
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: adapter.limits(), ..Default::default() })).expect("device");
+        let prefer = if crate::paths::Config::load().high_performance_gpu { wgpu::PowerPreference::HighPerformance } else { wgpu::PowerPreference::LowPower };
+        let (surface, adapter, device, queue) = match open_gpu(&window, prefer) {
+            Ok(g) => g,
+            Err(e) => {
+                let text = format!("skin studio could not start its graphics: {e}\n\nIt needs a graphics card (or the graphics built into the processor) with DirectX 12, Vulkan or OpenGL 3.3, and its newest driver.");
+                eprintln!("{text}");
+                rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("skin studio").set_description(text).show();
+                el.exit();
+                return;
+            }
+        };
         let caps = surface.get_capabilities(&adapter);
         let format = caps.formats.iter().copied().find(|f| !f.is_srgb()).unwrap_or(caps.formats[0]);
         let size = window.inner_size();
@@ -170,12 +200,14 @@ impl ApplicationHandler for App {
         let ctx = egui::Context::default();
         // the interface size is ours (config, Ctrl + and Ctrl -): egui must not zoom on its own as well
         ctx.options_mut(|o| o.zoom_with_keyboard = false);
-        let studio = Studio::new(ctx.clone());
+        let mut studio = Studio::new(ctx.clone());
+        let info = adapter.get_info();
+        studio.gpu_info = format!("Drawing with {} ({:?}).", info.name.trim(), info.backend);
         theme::install(&ctx);
         let egui_state = egui_winit::State::new(ctx.clone(), ViewportId::ROOT, &*window, Some(window.scale_factor() as f32), window.theme(), Some(device.limits().max_texture_dimension_2d as usize));
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
         let blur = crate::blur::Blur::new(&device, format);
-        self.live = Some(Live { window, surface, config, device, queue, format, ctx, egui_state, egui_renderer, blur, studio, session: None, rescale: None, last_resize: Instant::now(), last: Instant::now(), atlas_seen: 0, cs_ar_seen: (0.0, 0.0), wheel: Wheel::default(), fps_count: 0, fps_since: Instant::now(), was_in_skin: false, resume_after_skin: false, fading: Vec::new() });
+        self.live = Some(Live { window, surface, config, device, queue, format, ctx, egui_state, egui_renderer, blur, studio, session: None, rescale: None, last_resize: Instant::now(), last: Instant::now(), atlas_seen: 0, cs_ar_seen: (0.0, 0.0), wheel: Wheel::default(), fps_count: 0, fps_since: Instant::now(), frame_avg_ms: 16.7, was_in_skin: false, resume_after_skin: false, fading: Vec::new() });
         el.set_control_flow(ControlFlow::Poll);
         // shown only now that the slow GPU setup is done: the taskbar asks the window for its icon when it appears, and gives
         // up (showing the generic program icon for good) when the window does not answer in time
@@ -185,13 +217,11 @@ impl ApplicationHandler for App {
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
         let Some(l) = self.live.as_mut() else { return };
-        let resp = l.egui_state.on_window_event(&l.window, &ev);
-        // (egui asks for a repaint after a redraw too: that must not start another redraw, or the window never rests)
-        if resp.repaint && !matches!(ev, WindowEvent::RedrawRequested) {
-            l.window.request_redraw();
-        }
+        // (every frame is drawn anyway, see the end of `frame`: what egui says about repainting is not needed)
+        let _ = l.egui_state.on_window_event(&l.window, &ev);
         match ev {
             WindowEvent::CloseRequested => {
+                l.studio.save_config();
                 l.session = None;
                 el.exit();
             }
@@ -244,7 +274,7 @@ impl App {
         }
         let t_drain = t0.elapsed();
         // a map that was to replace this one failed to load: its music comes back
-        if !l.studio.loading {
+        if !l.studio.load.loading {
             if let Some(s) = &mut l.session {
                 s.cancel_fade();
             }
@@ -281,7 +311,6 @@ impl App {
             let new = if up { Some(next_ui_size(now, true)) } else if down { Some(next_ui_size(now, false)) } else if reset { Some(1.0) } else { None };
             if let Some(v) = new {
                 l.studio.cfg.ui_scale = v;
-                l.studio.cfg.save();
             }
         }
         let ppp = ui_scale(&l.window, l.studio.cfg.ui_scale);
@@ -302,7 +331,7 @@ impl App {
             }
         }
         let sv = match &l.session {
-            Some(s) => SessionView { loaded: true, clock: s.clock_ms, start: s.start_ms, end: s.end_ms, playing: s.playing, info: s.info.clone(), auto_offset: s.auto_offset_text(), link: s.map_link() },
+            Some(s) => SessionView { loaded: true, clock: s.clock_ms, start: s.start_ms, end: s.end_ms, playing: s.playing, info: s.info.clone(), auto_offset: s.auto_offset_text(), link: s.map_link(), map_offset: Some(s.map_offset_ms) },
             None => SessionView::default(),
         };
         let t_prep = t0.elapsed();
@@ -325,9 +354,9 @@ impl App {
                 });
                 if studio.mode == crate::studio::Mode::Skin {
                     if save_as && studio.skin_ed.current.is_some() {
-                        studio.pick(crate::studio::PickKind::SkinEditSaveAs);
+                        studio.pick(crate::studio::PickKind::SkinEditSaveAs, crate::studio::How::Save);
                     } else if save {
-                        crate::skin_editor::save_page(studio);
+                        studio.with_editor(crate::skin_editor::save_page);
                     }
                 } else {
                     if save {
@@ -353,14 +382,13 @@ impl App {
                     if space {
                         out.toggle_play = true;
                     }
-                    if f2 && !studio.loading {
+                    if f2 && !studio.load.loading {
                         studio.new_map();
                     }
                     if up || down {
                         let v = (studio.cfg.volume + if up { 0.05 } else { -0.05 }).clamp(0.0, 1.0);
                         studio.cfg.volume = v;
                         studio.cfg.muted = v <= 0.0;
-                        studio.cfg.save();
                         out.volume = Some(studio.effective_volume());
                     }
                     if left {
@@ -417,6 +445,7 @@ impl App {
                 l.cs_ar_seen = (0.0, 0.0);
             }
         }
+        let t_cmd = t0.elapsed();
         let size_px = (l.config.width as f32, l.config.height as f32);
         let vp_px = out.viewport.map(|r| [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp]).unwrap_or([0.0, 0.0, size_px.0, size_px.1]);
         // what the view needs, from the window and the settings panel (the first frame has no layout yet)
@@ -429,9 +458,9 @@ impl App {
             want_ss = l.session.as_ref().map(|s| s.built_ss).unwrap_or(want_ss);
         }
 
-        if l.studio.load_session && l.rescale.is_none() {
+        if l.studio.load.pending.is_some() && l.rescale.is_none() {
             // a skin change carries on from the moment being played
-            l.studio.resume = l.session.as_ref().map(|s| (s.clock_ms, s.playing));
+            l.studio.load.resume = l.session.as_ref().map(|s| (s.clock_ms, s.playing));
             let gpu = (l.device.clone(), l.queue.clone(), l.format, (l.config.width, l.config.height));
             if l.studio.start_session_load(want_ss, gpu) {
                 // another map is coming: this one's music eases out while it loads
@@ -443,14 +472,12 @@ impl App {
         // keep the skin sharp when the window is resized: rasterize again once the size has settled
         if let Some(s) = &l.session {
             let off = (want_ss / s.built_ss - 1.0).abs();
-            if off > 0.08 && l.rescale.is_none() && l.last_resize.elapsed() > Duration::from_millis(350) && !l.studio.loading {
+            if off > 0.08 && l.rescale.is_none() && l.last_resize.elapsed() > Duration::from_millis(350) && !l.studio.load.loading {
                 let job = s.rescale_job(want_ss);
                 let (tx, rx) = std::sync::mpsc::channel();
-                let ctx = l.ctx.clone();
                 std::thread::spawn(move || {
                     let r = job();
                     let _ = tx.send(r);
-                    ctx.request_repaint();
                 });
                 l.rescale = Some(rx);
             }
@@ -461,7 +488,7 @@ impl App {
             if cs_ar != l.cs_ar_seen {
                 l.cs_ar_seen = cs_ar;
                 l.studio.map_cs_ar = Some(cs_ar);
-                if l.studio.is_seamless() {
+                if l.studio.settings.is_seamless() {
                     l.studio.regen_pending = true;
                 }
             }
@@ -477,6 +504,7 @@ impl App {
                 return;
             }
         };
+        let t_acq = t0.elapsed();
         let view = frame.texture.create_view(&Default::default());
         // the interface, split where a window over everything starts (ui.rs marks the place): what is under it is drawn into a
         // texture of its own and shown blurred
@@ -508,7 +536,7 @@ impl App {
             if s.ended {
                 // the map has played out: a random one goes on to the next, a chosen one plays again
                 if l.studio.cfg.map == "random" {
-                    if !l.studio.load_session && !l.studio.loading {
+                    if l.studio.load.pending.is_none() && !l.studio.load.loading {
                         l.studio.new_map();
                     }
                 } else {
@@ -530,6 +558,7 @@ impl App {
             }));
             l.queue.submit(Some(enc.finish()));
         }
+        let t_scene = t0.elapsed();
         // the interface on top
         // when egui wants nothing drawn soon (nothing is animating): how long it can wait
         for (id, deltas) in &full.textures_delta.set {
@@ -551,18 +580,27 @@ impl App {
         let t_present = t0.elapsed();
         let _ = l.format;
         wait_for_refresh();
-        // (STUDIO_SLOW_MS lowers the limit, to catch the smaller hitches of a single missed refresh)
-        static SLOW_MS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| std::env::var("STUDIO_SLOW_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(40));
-        let slow_ms = *SLOW_MS;
-        if t0.elapsed() > Duration::from_millis(slow_ms) {
-            // a frame that took long: where the time went, for finding out why (written next to the settings)
+        // A frame much longer than the usual one (2.5 times, and over 6 ms: three missed refreshes at 480 Hz, a missed one at 144 and
+        // 60 Hz) is a hitch the eye can catch: where its time went goes into the log next to the settings, with the time of day, so a
+        // stutter that was seen can be found. STUDIO_SLOW_MS sets the limit by hand.
+        static SLOW_MS: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| std::env::var("STUDIO_SLOW_MS").ok().and_then(|v| v.parse().ok()));
+        let total_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        let limit = SLOW_MS.unwrap_or((2.5 * l.frame_avg_ms).max(6.0));
+        // (a hitch counts for little in the average, so one long frame does not hide the next)
+        l.frame_avg_ms += (total_ms.min(l.frame_avg_ms * 1.5) - l.frame_avg_ms) * 0.02;
+        if total_ms > limit {
             if let Some(dir) = std::env::var_os("APPDATA") {
                 use std::io::Write;
                 let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+                let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
                 if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(std::path::Path::new(&dir).join("skin-studio").join("slow-frames.log")) {
-                    let _ = writeln!(f, "at {:.1} s, skin={} total {:.0} ms: prepare {:.0} (new map {:.0}, regen {:.0}, sheet {:.0}), ui {:.0}, tessellate/etc {:.0}, render {:.0}, present {:.0}, display wait {:.0}", APP_START.elapsed().as_secs_f64(), in_skin, ms(t0.elapsed()), ms(t_prep), ms(t_drain), ms(t_regen - t_drain), ms(t_sheet - t_regen), ms(t_ui - t_prep), ms(t_render - t_ui), ms(t_render.saturating_sub(t_a)), ms(t_present - t_render), ms(t0.elapsed() - t_present));
+                    let _ = writeln!(f, "unix {unix:.2}, at {:.1} s, skin={} total {:.1} ms (usual {:.1}): prepare {:.1} (new map {:.1}, regen {:.1}, sheet {:.1}), ui {:.1}, commands {:.1}, render {:.1} (acquire {:.1}, gameplay {:.1}, interface {:.1}), present {:.1}, display wait {:.1}", APP_START.elapsed().as_secs_f64(), in_skin, total_ms, l.frame_avg_ms, ms(t_prep), ms(t_drain), ms(t_regen - t_drain), ms(t_sheet - t_regen), ms(t_ui - t_prep), ms(t_cmd - t_ui), ms(t_render.saturating_sub(t_a)), ms(t_acq.saturating_sub(t_a)), ms(t_scene - t_acq), ms(t_render - t_scene), ms(t_present - t_render), ms(t0.elapsed() - t_present));
                 }
             }
+        }
+        // (not while a slider is held: the file is written when it is let go)
+        if !l.ctx.input(|i| i.pointer.any_down()) {
+            l.studio.save_config();
         }
         l.fps_count += 1;
         if l.fps_since.elapsed() >= Duration::from_secs(2) {
@@ -586,25 +624,42 @@ fn install_session(l: &mut Live, s: Box<Session>) {
     s.resize(size);
     // the map the worker picked decides how the seamless line is spaced
     l.cs_ar_seen = (0.0, 0.0);
-    s.set_follow(l.studio.atlas.clone());
+    // (the worker built it with the frames of when it started; only newer ones are uploaded here)
+    if !s.follows(&l.studio.atlas) {
+        s.set_follow(l.studio.atlas.clone());
+    }
     // after a skin change the same map carries on from where the old session has got to, not from where it was when loading began
-    if let (Some(old), Some(_)) = (&l.session, l.studio.resume) {
+    if let (Some(old), Some(_)) = (&l.session, l.studio.load.resume) {
         if old.map_path_eq(&s) {
             s.seek_to(old.clock_ms);
             s.set_playing(old.playing);
         }
     }
     s.start();
-    // the old music eases out under the new one
-    if let Some(f) = l.session.replace(s).and_then(Session::into_fading) {
-        l.fading.push(f);
+    // the old music eases out under the new one; the rest of the old session (its textures and buffers) is freed on another thread
+    if let Some(mut old) = l.session.replace(s) {
+        if let Some(f) = old.take_fading() {
+            l.fading.push(f);
+        }
+        std::thread::spawn(move || drop(old));
     }
-    l.studio.loading = false;
-    l.studio.session_error.clear();
+    l.studio.load.loading = false;
+    l.studio.load.error.clear();
 }
 
 pub fn run() {
     std::sync::LazyLock::force(&APP_START);
+    share_the_cpu();
+    // (before anything looks for a copy there)
+    game::move_old_work_dir();
+    // the copies of lazer's maps and skins that earlier versions made (they are read where lazer keeps them now), once
+    let started = std::time::SystemTime::now();
+    std::thread::spawn(move || game::realm::drop_old_copies(started));
+    // the graphics card for the edits, found in the background so the first edit does not wait for it
+    let cfg = crate::paths::Config::load();
+    engine::gpu::set_high_performance(cfg.high_performance_gpu);
+    engine::gpu::set_allowed(cfg.gpu_edits);
+    std::thread::spawn(engine::gpu::warm);
     let mut builder = EventLoop::builder();
     #[cfg(windows)]
     {
@@ -614,6 +669,26 @@ pub fn run() {
     let event_loop = builder.build().expect("event loop");
     let mut app = App::new();
     event_loop.run_app(&mut app).expect("run");
+}
+
+/// The window's thread draws every frame, so it must not wait for the edits, the skin loading and the scans (rayon's pool): those
+/// get one core fewer than the machine has (left to the window, the music and the rest of the system) and a lower priority, and the
+/// window's thread a higher one, so on a busy machine a frame is drawn first and the work done in the time between.
+fn share_the_cpu() {
+    let n = std::thread::available_parallelism().map_or(2, |n| n.get());
+    let _ = rayon::ThreadPoolBuilder::new().num_threads(n.saturating_sub(1).max(1)).start_handler(|_| set_thread_priority(false)).build_global();
+    set_thread_priority(true);
+}
+
+/// Above normal for the window's thread (`ui`), below normal for a worker. (Windows only; elsewhere the default.)
+fn set_thread_priority(ui: bool) {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL};
+        SetThreadPriority(GetCurrentThread(), if ui { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL });
+    }
+    #[cfg(not(windows))]
+    let _ = ui;
 }
 
 #[cfg(test)]

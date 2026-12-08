@@ -124,7 +124,7 @@ pub fn frame(ctx: &egui::Context, st: &mut Studio, size: Vec2, sv: &SessionView)
 }
 
 pub fn session() -> SessionView {
-    SessionView { loaded: true, clock: 8000.0, start: 0.0, end: 184000.0, playing: true, info: "Some Artist - Some Title [Hard] | skin Argon Pro | 434 objects".into(), auto_offset: Some("Adds -12 to -18 ms over 3 timing sections.".into()), link: Some("https://osu.ppy.sh/b/1".into()) }
+    SessionView { loaded: true, clock: 8000.0, start: 0.0, end: 184000.0, playing: true, info: "Some Artist - Some Title [Hard] | skin Argon Pro | 434 objects".into(), auto_offset: Some("Lines this song up with the map at -12 to -18 ms over 3 timing sections.".into()), link: Some("https://osu.ppy.sh/b/1".into()), map_offset: Some(-15.0) }
 }
 
 pub fn sizes() -> Vec<Vec2> {
@@ -144,7 +144,7 @@ mod tests {
         st.cfg.welcomed = true;
         st.motion.open = true;
         st.status.clear();
-        st.settings = engine::presets::default_settings();
+        st.settings = engine::presets::startup();
         (ctx, st)
     }
 
@@ -171,9 +171,7 @@ mod tests {
     fn nothing_overlaps_or_is_cut_in_the_followpoints_tab() {
         let (ctx, mut st) = studio();
         // Turn on Outline, Drop shadow, and Debanding so the expanded Look controls are audited at every size.
-        st.settings["outline_on"] = serde_json::json!(true);
-        st.settings["shadow_on"] = serde_json::json!(true);
-        st.settings["deband_on"] = serde_json::json!(true);
+        (st.settings.outline_on, st.settings.shadow_on, st.settings.deband_on) = (true, true, true);
         st.cfg.mod_hr = true;
         st.cfg.mod_hd = true;
         st.cfg.cs_override_on = true;
@@ -183,7 +181,7 @@ mod tests {
         let sv = session();
         let mut all = vec![];
         for size in sizes() {
-            for tab in [Tab::Animation, Tab::Timing, Tab::Look, Tab::Preview] {
+            for tab in [Tab::Animation, Tab::Timing, Tab::Look, Tab::Gameplay] {
                 st.tab = tab;
                 st.mode = Mode::Followpoints;
                 for (curves, lane) in [(true, 0usize), (false, 0), (true, 7), (true, 5)] {
@@ -208,7 +206,7 @@ mod tests {
     fn long_data(st: &mut Studio) {
         st.path = Some(std::path::PathBuf::from("C:/Users/Someone With A Long Name/Documents/skin-studio/saved-followpoints/a very long folder name for a set of settings/followpoint-settings.json"));
         st.history = (0..4)
-            .map(|i| crate::state::HistoryEntry { id: format!("h{i}"), name: format!("Chevron (bold) | 250-ease-in-out fast start slow end | speed 0.917 | shift -100 ms {i}"), when: "2026-11-19 13:10".into(), settings: serde_json::json!({}) })
+            .map(|i| crate::state::HistoryEntry { id: format!("h{i}"), name: format!("Chevron (bold) | 250-ease-in-out fast start slow end | speed 0.917 | shift -100 ms {i}"), when: "2026-11-19 13:10".into(), settings: engine::settings::Settings::from_json(&serde_json::json!({})) })
             .collect();
         st.hist_confirm = Some(("h0".into(), std::time::Instant::now()));
         st.skins = (0..6).map(|i| (format!("-     # owoTuna {{1.4}} CK # -     - [- # owoTuna {{1.4}} CK # -] (osu!lazer) {i}"), format!("C:/skins/{i}"))).collect();
@@ -223,7 +221,7 @@ mod tests {
         let sv = session();
         let mut all = vec![];
         for size in sizes() {
-            for tab in [Tab::Animation, Tab::Timing, Tab::Look, Tab::Preview] {
+            for tab in [Tab::Animation, Tab::Timing, Tab::Look, Tab::Gameplay] {
                 st.tab = tab;
                 st.mode = Mode::Followpoints;
                 let (shapes, screen) = frame(&ctx, &mut st, size, &sv);
@@ -259,7 +257,7 @@ mod tests {
         let mut all = vec![];
         for size in sizes() {
             st.skin_ed = crate::skin_editor::SkinEditor::default();
-            for page in [SkinPage::Pictures, SkinPage::Create, SkinPage::Edits, SkinPage::Scan, SkinPage::Ini, SkinPage::Output] {
+            for page in [SkinPage::Elements, SkinPage::Mix, SkinPage::Create, SkinPage::Edits, SkinPage::Scan, SkinPage::Ini, SkinPage::Output] {
                 st.skin_ed.page = page;
                 let (shapes, screen) = frame(&ctx, &mut st, size, &sv);
                 report(&format!("{}x{} empty {}", size.x, size.y, page as u8), problems(&shapes, screen, TOLERATED), &mut all);
@@ -269,7 +267,7 @@ mod tests {
             st.skin_ed.open_picture(&pic, None).unwrap();
             let (cw, ch) = st.skin_ed.out_dims();
             for (name, op) in crate::skin_editor::add_menu_items(cw, ch, true) {
-                st.skin_ed.ops = vec![op];
+                st.skin_ed.set_ops(vec![op]);
                 st.skin_ed.page = SkinPage::Edits;
                 let (shapes, screen) = frame(&ctx, &mut st, size, &sv);
                 report(&format!("{}x{} edit {name}", size.x, size.y), problems(&shapes, screen, TOLERATED), &mut all);
@@ -283,7 +281,7 @@ mod tests {
             st.skin_ed.ini.slider_border = Some([255, 255, 255]);
             st.skin_ed.ini.slider_track_override = Some([16, 16, 24]);
             st.skin_ed.backups = vec![("a-really-long-backup-file-name-for-audit@2x.png".into(), pic.clone(), pic.clone())];
-            st.skin_ed.ops = vec![engine::edit::Op::Invert, engine::edit::Op::Flip { horizontal: true }];
+            st.skin_ed.set_ops(vec![engine::edit::Op::Invert, engine::edit::Op::Flip { horizontal: true }]);
             st.skin_ed.page = SkinPage::Edits;
             let (shapes, screen) = frame(&ctx, &mut st, size, &sv);
             report(&format!("{}x{} split-multi", size.x, size.y), problems(&shapes, screen, TOLERATED), &mut all);
@@ -302,13 +300,16 @@ mod tests {
                 ],
                 notes: vec![engine::scan::SkinNote { file: Some("a-really-long-picture-name-that-is-longer-than-the-list-is-wide@2x.png".into()), severity: 0.5, text: "The @2x (2880 x 1360) is not twice the size of its 1x (1000 x 700): the two look different in game.".into() }],
             });
-            for page in [SkinPage::Pictures, SkinPage::Create, SkinPage::Scan, SkinPage::Ini, SkinPage::Output] {
+            // the mixer with both sides read, every group open and every part chosen (the skin as its own source: the buttons say why
+            // they are off)
+            crate::skin_mix::fill_for_audit(&mut st.skin_ed, &d);
+            for page in [SkinPage::Elements, SkinPage::Mix, SkinPage::Create, SkinPage::Scan, SkinPage::Ini, SkinPage::Output] {
                 st.skin_ed.page = page;
                 let (shapes, screen) = frame(&ctx, &mut st, size, &sv);
                 report(&format!("{}x{} skin {}", size.x, size.y, page as u8), problems(&shapes, screen, TOLERATED), &mut all);
             }
             st.skin_ed.page = SkinPage::Edits;
-            st.skin_ed.ops.clear();
+            st.skin_ed.steps.clear();
             st.skin_ed.add_open = true;
             let (shapes, screen) = frame(&ctx, &mut st, size, &sv);
             report(&format!("{}x{} add menu", size.x, size.y), problems(&shapes, screen, TOLERATED), &mut all);
@@ -355,6 +356,41 @@ mod tests {
         }
         assert!(st.skin_ed.dir.is_none() && st.skin_ed.files.is_empty());
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// The toolbar's Settings button opens its menu, in both halves of the app (it once only opened from the start-up hook).
+    #[test]
+    fn the_settings_button_opens_its_menu() {
+        fn texts(s: &Shape, out: &mut Vec<(String, Rect)>) {
+            match s {
+                Shape::Vec(v) => v.iter().for_each(|s| texts(s, out)),
+                Shape::Text(t) => out.push((t.galley.text().to_string(), t.visual_bounding_rect())),
+                _ => {}
+            }
+        }
+        for mode in [Mode::Followpoints, Mode::Skin] {
+            let (ctx, mut st) = studio();
+            st.mode = mode;
+            let (sv, size) = (session(), Vec2::new(1280.0, 720.0));
+            let shown = |ctx: &egui::Context, st: &mut Studio, events: Vec<egui::Event>| {
+                let mut raw = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)), ..Default::default() };
+                raw.events = events;
+                let mut out = UiOut::default();
+                let full = ctx.run_ui(raw, |ui| ui::draw(ui, st, &sv, &mut out));
+                let mut t = vec![];
+                full.shapes.iter().for_each(|c| texts(&c.shape, &mut t));
+                t
+            };
+            let t = shown(&ctx, &mut st, vec![]);
+            let at = t.iter().find(|(s, r)| s == "Settings" && r.center().y < 56.0).map(|(_, r)| r.center()).expect("the Settings button");
+            assert!(!t.iter().any(|(s, _)| s == "GPU-accelerated edits"), "the menu is shut at first");
+            let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            let mut last = vec![];
+            for events in [vec![egui::Event::PointerMoved(at)], vec![press(true)], vec![press(false)], vec![], vec![]] {
+                last = shown(&ctx, &mut st, events);
+            }
+            assert!(last.iter().any(|(s, _)| s == "GPU-accelerated edits"), "a click opens the menu ({mode:?})");
+        }
     }
 
     /// The blur behind a window over everything fades in as the window does, and starts again when the window opens again.

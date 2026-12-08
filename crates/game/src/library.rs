@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use crate::beatmap::Beatmap;
 
-fn xorshift(s: &mut u64) -> u64 {
+pub(crate) fn xorshift(s: &mut u64) -> u64 {
     *s ^= *s << 13;
     *s ^= *s >> 7;
     *s ^= *s << 17;
@@ -91,14 +91,16 @@ pub fn random_map(songs: &Path, seed: u64, stars: Option<((f32, f32), &Path)>) -
     Err("No suitable map found in that folder.".into())
 }
 
-/// The star rating osu!stable worked out for a difficulty in its Songs folder `songs`, from its `osu!.db` at `db`.
-pub fn stars_in_osu_db(db: &Path, songs: &Path, osu: &Path) -> Option<f32> {
+/// What osu!stable knows of a difficulty in its Songs folder `songs`, from its `osu!.db` at `db`: its star rating (when worked out)
+/// and minus its online offset, in ms (what osu!lazer adds to its clock for the set once it has the map).
+pub fn stable_map_of(db: &Path, songs: &Path, osu: &Path) -> Option<(Option<f32>, f32)> {
     let rel = osu.strip_prefix(songs).ok()?;
     let mut parts = rel.components();
     let folder = parts.next()?.as_os_str().to_str()?;
     let file = parts.as_path().to_str()?;
     let maps = osu_db_cached(db).ok()?;
-    maps.iter().find(|m| m.folder.eq_ignore_ascii_case(folder) && m.file == file).map(|m| m.stars).filter(|s| *s > 0.0)
+    let m = maps.iter().find(|m| m.folder.eq_ignore_ascii_case(folder) && m.file == file)?;
+    Some(((m.stars > 0.0).then_some(m.stars), -(m.online_offset as f32)))
 }
 
 /// One difficulty as osu!stable lists it in its `osu!.db`.
@@ -119,6 +121,8 @@ pub struct StableMap {
     /// osu!'s total time, in milliseconds.
     pub length: f64,
     pub source: String,
+    /// The online offset of the set, in ms (set on the website).
+    pub online_offset: i16,
     /// Unix seconds.
     pub last_played: Option<i64>,
     /// When the difficulty's file last changed (when it was added, unless it was updated since), in Unix seconds.
@@ -179,6 +183,9 @@ impl Db<'_> {
     }
     fn u8(&mut self) -> Result<u8, String> {
         Ok(self.take(1)?[0])
+    }
+    fn i16(&mut self) -> Result<i16, String> {
+        Ok(i16::from_le_bytes(self.take(2)?.try_into().unwrap()))
     }
     fn i32(&mut self) -> Result<i32, String> {
         Ok(i32::from_le_bytes(self.take(4)?.try_into().unwrap()))
@@ -278,7 +285,7 @@ pub fn read_osu_db(path: &Path) -> Result<Vec<StableMap>, String> {
         let mode = d.u8()?;
         let source = d.string()?;
         d.string()?; // tags
-        d.skip(2)?; // online offset
+        let online_offset = d.i16()?;
         d.string()?; // title font
         let unplayed = d.u8()? != 0;
         let played = d.i64()?;
@@ -302,6 +309,7 @@ pub fn read_osu_db(path: &Path) -> Result<Vec<StableMap>, String> {
             bpm: most_common_bpm(&points, last_time),
             length: total,
             source,
+            online_offset,
             last_played: (!unplayed && played > 0).then(|| ticks_to_unix(played)),
             date_added: ticks_to_unix(modified),
         });
@@ -341,7 +349,7 @@ pub fn background_file(osu: &Path) -> Option<String> {
 /// difficulty from it: the one with the most objects.
 pub fn open_archive(path: &Path) -> Result<PathBuf, String> {
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "map".into());
-    let dir = std::env::temp_dir().join("skinstudio").join("maps").join(stem);
+    let dir = crate::work_dir().join("maps").join(stem);
     let stamp = dir.join(".extracted");
     let src_time = std::fs::metadata(path).and_then(|m| m.modified()).ok();
     let fresh = std::fs::metadata(&stamp).and_then(|m| m.modified()).ok().zip(src_time).is_some_and(|(a, b)| a >= b);

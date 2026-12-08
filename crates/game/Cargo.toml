@@ -10,3 +10,5 @@ png = "0.18"
 fontdue = "0.9"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 rayon = "1.12.0"
+# lazer's database is mapped, not read into memory (already in the workspace through wgpu and fontdb, the same version)
+memmap2 = "0.9.12"

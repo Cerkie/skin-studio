@@ -5,7 +5,9 @@
 //! sound gets louder, millisecond by millisecond, in three frequency bands, so kicks, snares and hi-hats all count), and the hit
 //! objects are slid against it: the shift that puts the most objects on onsets is the offset. That is done for the whole map, then
 //! for each red line's stretch of the map within a short distance of the whole map's result (so a stream cannot be matched a
-//! quarter beat off). A result that does not stand out is not used.
+//! quarter beat off). A result that does not stand out is not used. The hit sounds go on the onsets: by the owner's ear that is
+//! right to within about a millisecond (Rasen Zetsubou (Frey) -13.8 found, -14 to -16 heard; Taketori Hishou (Heilia) -30.3
+//! found, about -30 heard). Putting them later, where the music has swelled to half its energy, was tried and was late by up to 8 ms.
 use game::beatmap::{Beatmap, Kind};
 
 /// How far from the map's own timing the whole map is searched, in ms.
@@ -24,9 +26,9 @@ const AGREE: f32 = 8.0;
 /// standard deviations below its best). Over 60 maps put on another map's song, this let one more through.
 const NEAR: f32 = 20.0;
 const TIE: f32 = 0.75;
-/// What most maps come to (the median over 60 lazer maps; nearly all are -40 to -12): mostly the constant difference between this
-/// decoder and how maps were timed. A map that cannot be told gets it, so it stays in line with the others (and with a music offset
-/// set on them).
+/// What most maps come to (the median over 60 lazer maps; nearly all are -40 to -12): where the music's beats are against the
+/// objects as this program plays them (its samples match ffmpeg's, which trims an mp3 as BASS does, to the sample on 24 songs; the
+/// onset curve is about 1 ms off on real drum samples). A map that cannot be told gets it, as it is the likeliest.
 pub const TYPICAL: f32 = -23.0;
 
 /// What the interface says when a map could not be told.
@@ -34,7 +36,7 @@ pub fn untold() -> String {
     format!("Could not tell from this song; uses the usual {TYPICAL:+.0} ms.")
 }
 
-/// The offset to add to the music offset, by map time: each stretch from `from_ms` on.
+/// The music offset that puts a map's objects on the beats of its song, by map time: each stretch from `from_ms` on.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Offsets {
     pub sections: Vec<Section>,
@@ -51,7 +53,7 @@ pub struct Section {
 }
 
 impl Offsets {
-    /// The offset at map time `t`.
+    /// The offset at map time `t`, as found.
     pub fn at(&self, t: f32) -> f32 {
         self.sections.iter().rev().find(|s| s.from_ms <= t).or(self.sections.first()).map(|s| s.offset_ms).unwrap_or(0.0)
     }
@@ -63,9 +65,9 @@ impl Offsets {
         }
         let (lo, hi) = self.sections.iter().fold((f32::MAX, f32::MIN), |(lo, hi), s| (lo.min(s.offset_ms), hi.max(s.offset_ms)));
         if hi - lo < 1.5 {
-            format!("Adds {:+.0} ms to this map.", self.at(0.0))
+            format!("Lines this song up with the map at {:+.0} ms.", self.at(0.0))
         } else {
-            format!("Adds {lo:+.0} to {hi:+.0} ms over {} timing sections.", self.sections.len())
+            format!("Lines this song up with the map at {lo:+.0} to {hi:+.0} ms over {} timing sections.", self.sections.len())
         }
     }
 }
@@ -76,8 +78,18 @@ pub fn estimate(map: &Beatmap) -> Option<Offsets> {
     let file = std::fs::File::open(map.audio_path()).ok()?;
     let dec = rodio::Decoder::try_from(file).ok()?;
     let (channels, rate) = (dec.channels().get() as usize, dec.sample_rate().get() as usize);
-    let data: Vec<f32> = dec.collect();
-    let mono: Vec<f32> = data.chunks_exact(channels.max(1)).map(|c| c.iter().sum::<f32>() / c.len() as f32).collect();
+    // mixed down while it is decoded: the song is never held in memory with all its channels (a third of the memory for a stereo song)
+    let ch = channels.max(1);
+    let mut mono: Vec<f32> = Vec::with_capacity(dec.total_duration().map_or(0, |d| (d.as_secs_f64() * rate as f64) as usize + rate));
+    let (mut acc, mut k) = (0.0f32, 0);
+    for s in dec {
+        acc += s;
+        k += 1;
+        if k == ch {
+            mono.push(acc / ch as f32);
+            (acc, k) = (0.0, 0);
+        }
+    }
     let onset = onset_curve(&mono, rate);
     let hits: Vec<f32> = map.objects.iter().filter(|o| !matches!(o.kind, Kind::Spinner)).map(|o| o.time).collect();
     let reds: Vec<f32> = map.timing.iter().filter(|t| t.uninherited).map(|t| t.time).collect();

@@ -15,7 +15,7 @@ static CACHED_DIR: OnceLock<Option<PathBuf>> = OnceLock::new();
 pub fn legacy_default_skin_dir() -> Option<PathBuf> {
     CACHED_DIR
         .get_or_init(|| {
-            let cache = std::env::temp_dir().join("skinstudio").join("legacy-default-skin");
+            let cache = crate::work_dir().join("legacy-default-skin");
             if cache.join(MARKER).is_file() && cache.join("hitcircle@2x.png").is_file() {
                 return Some(cache);
             }

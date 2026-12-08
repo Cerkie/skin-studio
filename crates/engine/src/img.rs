@@ -234,9 +234,6 @@ impl Img {
         }
     }
 
-    pub fn max_alpha(&self) -> f32 {
-        self.px.iter().fold(0.0, |m, p| m.max(p[3]))
-    }
 }
 
 // ---------------------------------------------------------------------------------------------- kernels
@@ -408,6 +405,11 @@ pub fn blur(src: &Img, sigma: f32) -> Img {
     let r = k.len() / 2;
     let (w, h) = (src.w, src.h);
     let par = w * h >= PAR_THRESHOLD;
+    // (on the graphics card when there is one: the same sums)
+    let mut out = Img::new(w, h);
+    if crate::gpu::blur(src.px.as_flattened(), out.px.as_flattened_mut(), w, h, 4, &k, crate::gpu::Edge::Zero) {
+        return out;
+    }
 
     let mut tmp = Img::new(w, h);
     let h_row = |(y, row_out): (usize, &mut [[f32; 4]])| {
@@ -460,7 +462,6 @@ pub fn blur(src: &Img, sigma: f32) -> Img {
         tmp.px.chunks_mut(w).enumerate().for_each(h_row);
     }
 
-    let mut out = Img::new(w, h);
     let v_row = |(y, row_out): (usize, &mut [[f32; 4]])| {
         let k_start = r.saturating_sub(y);
         let k_end = (r + h - y).min(k.len());
@@ -492,7 +493,10 @@ pub fn blur_plane(a: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
     let k = gauss_kernel(sigma);
     let r = k.len() / 2;
     let par = w * h >= PAR_THRESHOLD;
-
+    let mut out = vec![0.0f32; w * h];
+    if crate::gpu::blur(a, &mut out, w, h, 1, &k, crate::gpu::Edge::Zero) {
+        return out;
+    }
     let mut tmp = vec![0.0f32; w * h];
     let h_row = |(y, row_out): (usize, &mut [f32])| {
         let row_in = &a[y * w..(y + 1) * w];
@@ -530,7 +534,6 @@ pub fn blur_plane(a: &[f32], w: usize, h: usize, sigma: f32) -> Vec<f32> {
         tmp.chunks_mut(w).enumerate().for_each(h_row);
     }
 
-    let mut out = vec![0.0f32; w * h];
     let v_row = |(y, row_out): (usize, &mut [f32])| {
         let k_start = r.saturating_sub(y);
         let k_end = (r + h - y).min(k.len());

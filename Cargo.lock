@@ -955,11 +955,14 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 name = "engine"
 version = "0.4.2"
 dependencies = [
+ "bytemuck",
  "fontdue",
  "png",
+ "pollster 1.0.1",
  "rayon",
  "serde",
  "serde_json",
+ "wgpu",
 ]
 
 [[package]]
@@ -1254,6 +1257,7 @@ version = "0.4.2"
 dependencies = [
  "engine",
  "fontdue",
+ "memmap2",
  "png",
  "rayon",
  "zip",
@@ -2643,7 +2647,6 @@ name = "preview"
 version = "0.4.2"
 dependencies = [
  "bytemuck",
- "engine",
  "game",
  "wgpu",
 ]
@@ -2654,12 +2657,9 @@ version = "0.4.2"
 dependencies = [
  "engine",
  "game",
- "pollster 1.0.1",
  "preview",
  "rodio",
  "wgpu",
- "windows-sys 0.61.2",
- "winit",
 ]
 
 [[package]]
@@ -3264,7 +3264,9 @@ dependencies = [
  "pollster 1.0.1",
  "preview",
  "preview-window",
+ "rayon",
  "rfd",
+ "serde",
  "serde_json",
  "wgpu",
  "windows-sys 0.61.2",

@@ -9,41 +9,56 @@ use std::time::Instant;
 use engine::atlas::Atlas;
 use engine::gen::Frame;
 use engine::presets;
-use engine::settings::{Settings, SEAMLESS};
+use engine::settings::Settings;
 use preview_window::session::{self, Session, SessionConfig};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::paths::{self, Config};
+use crate::skin_editor::SkinEditor;
 use crate::state::{self, HistoryEntry};
+
+mod host;
+mod files;
+
+pub use host::*;
+pub use files::*;
+
+
+/// A new gameplay session asked for: on the same map (a new skin, a changed setting) or on another one. Another map wins when both
+/// are asked for before it loads.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Reload {
+    SameMap,
+    NewMap,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Tab {
     Animation,
     Timing,
     Look,
-    Preview,
+    Gameplay,
 }
 
 pub const TABS: [(Tab, &str); 4] = [
     (Tab::Animation, "Animation"),
     (Tab::Timing, "Timing"),
     (Tab::Look, "Look"),
-    (Tab::Preview, "Preview"),
+    (Tab::Gameplay, "Gameplay"),
 ];
 
+/// What a file dialog asks for (`How` says whether it is a file, a folder or where to save; `dialog` has the title and the files
+/// offered).
 #[derive(Clone, Copy, Debug)]
 pub enum PickKind {
     SkinEditSkin,
-    SkinEditSkinFolder,
     SkinEditPicture,
     SkinEditSaveAs,
     OpenSettings,
     SaveSettings,
     CustomImage,
     Skin,
-    SkinFolder,
     SoundSkin,
-    SoundSkinFolder,
     Map,
     Songs,
     ExportDir,
@@ -51,6 +66,14 @@ pub enum PickKind {
     /// The picture of layer `n` of the element creator, and the font file of a text layer.
     CreatorImage(usize),
     CreatorFont(usize),
+}
+
+/// How a file dialog asks: for a file, a folder, or where to save one.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum How {
+    File,
+    Folder,
+    Save,
 }
 
 pub enum Msg {
@@ -72,6 +95,11 @@ pub enum Msg {
     Status(String),
     ImportDone(Result<engine::analyze::Analysis, String>),
     HistoryChanged,
+    /// The skin mixer read one side (0: the open skin, 1: the skin parts are taken from), a thumbnail of one of its parts, and a
+    /// finished mix.
+    MixSide { gen: u64, side: usize, result: Result<crate::skin_mix::Survey, String> },
+    MixThumb { gen: u64, side: usize, part: usize, size: [usize; 2], rgba: Vec<u8> },
+    MixDone(Result<crate::skin_mix::Done, String>),
 }
 
 #[derive(Default)]
@@ -81,6 +109,61 @@ pub struct ImportState {
     pub result: Option<Value>,
     pub report: String,
     pub running: bool,
+}
+
+/// The text in the settings search box; the box is shown (it is a button until it is wanted), and wants the keyboard.
+#[derive(Default)]
+pub struct Search {
+    pub text: String,
+    pub open: bool,
+    pub focus: bool,
+}
+
+/// The status text the toast last showed, and when it appeared.
+pub struct Toast {
+    pub shown: String,
+    pub at: Instant,
+}
+
+/// The animation card: where it is in its loop (ms), how fast it plays, the last time it moved, whether it is being scrubbed or
+/// plays, and the frame its texture shows.
+pub struct AnimPreview {
+    pub pos: f32,
+    pub speed: f32,
+    /// How many screen pixels each pixel of the animation gets (1 = real size). It is kept to what fits.
+    pub zoom: f32,
+    /// The most room the dock leaves the preview (width, height in points); the dock sets it every frame.
+    pub limit: (f32, f32),
+    pub last: Instant,
+    pub scrub: bool,
+    pub playing: bool,
+    pub tex: Option<egui::TextureHandle>,
+    pub idx: usize,
+    pub gen: u64,
+}
+
+/// The logo in the toolbar: its picture, when it was last pressed (it bounces), the sound player, and the hit sound of the picked skin
+/// (found once per skin and kept).
+pub struct Logo {
+    pub tex: Option<egui::TextureHandle>,
+    /// The size in pixels the logo texture was made for.
+    pub px: usize,
+    pub pressed: Option<Instant>,
+    pub sfx: preview_window::sfx::Sfx,
+    sound: Option<((String, String), Option<PathBuf>)>,
+    /// The skins whose hit sound is being found in the background.
+    warm: Option<(String, String)>,
+}
+
+/// The gameplay session: the one to load when the frame is next drawn (`request_reload`), the map time and play state to carry on
+/// from (set by the app), the .osu file it plays, and whether it is loading or failed to.
+#[derive(Default)]
+pub struct SessionLoad {
+    pub pending: Option<Reload>,
+    pub resume: Option<(f32, bool)>,
+    pub map: Option<PathBuf>,
+    pub loading: bool,
+    pub error: String,
 }
 
 /// The two halves of the application: making followpoint animations (with the gameplay preview) and editing the pictures of a skin.
@@ -94,14 +177,12 @@ pub struct Studio {
     pub mode: Mode,
     pub skin_ed: crate::skin_editor::SkinEditor,
     pub cfg: Config,
-    pub settings: Value,
+    /// The settings as they were last written (`save_config`).
+    cfg_saved: Config,
+    pub settings: Settings,
     pub path: Option<PathBuf>,
     pub dirty: bool,
-    /// The text in the settings search box.
-    pub search: String,
-    /// The search box of the panel is shown (it is a button until it is wanted), and wants the keyboard.
-    pub search_open: bool,
-    pub search_focus: bool,
+    pub search: Search,
     pub frames: Vec<Frame>,
     pub fps: f32,
     pub atlas: Option<Arc<Atlas>>,
@@ -112,9 +193,11 @@ pub struct Studio {
     /// Text being edited, by field id; refreshed from the settings whenever a box is not focused.
     pub bufs: HashMap<String, String>,
     pub status: String,
-    /// The status text the toast last showed, and when it appeared.
-    pub status_shown: String,
-    pub status_at: std::time::Instant,
+    /// Which graphics the app draws with (and whether the edits run on them), for the Settings menu.
+    pub gpu_info: String,
+    /// Open the Settings menu (a search result for one of its settings, or SKIN_STUDIO_OPEN=settings).
+    pub open_settings: bool,
+    pub toast: Toast,
     pub regen_pending: bool,
     regen_busy: bool,
     last_regen: Instant,
@@ -122,45 +205,16 @@ pub struct Studio {
     pub history: Vec<HistoryEntry>,
     pub hist_confirm: Option<(String, Instant)>,
     pub import: ImportState,
-    /// Where the animation card is in its loop (ms), how fast it plays, and the last time it moved.
-    pub anim_pos: f32,
-    /// The logo in the toolbar: its picture, when it was last pressed (it bounces), the sound player, and the hit sound of the picked skin
-    /// (found once per skin and kept).
-    pub logo_tex: Option<egui::TextureHandle>,
-    /// The size in pixels the logo texture was made for.
-    pub logo_px: usize,
-    pub logo_pressed: Option<Instant>,
-    pub sfx: preview_window::sfx::Sfx,
-    logo_sound: Option<((String, String), Option<PathBuf>)>,
-    /// The skins whose hit sound is being found in the background.
-    logo_warm: Option<(String, String)>,
+    pub anim: AnimPreview,
+    pub logo: Logo,
     skin_folder: std::cell::RefCell<Option<(String, Option<PathBuf>)>>,
     /// The motion editor's selection, zoom and undo history.
     pub motion: crate::motion::MotionState,
-    pub anim_speed: f32,
-    /// The animation preview: how many screen pixels each pixel of the animation gets (1 = real size). It is kept to what fits.
-    pub anim_zoom: f32,
     /// The interface size in use now (a factor of the system's scaling), and the size a slider is being
     /// dragged to (only applied when it is let go: the slider itself grows and shrinks with the interface).
     pub ui_now: f32,
     pub ui_pending: Option<f32>,
-    /// The most room the dock leaves the preview (width, height in points); the dock sets it every frame.
-    pub anim_limit: (f32, f32),
-    pub anim_last: Instant,
-    pub anim_scrub: bool,
-    pub anim_playing: bool,
-    pub anim_tex: Option<egui::TextureHandle>,
-    pub anim_idx: usize,
-    pub anim_gen: u64,
-    pub load_session: bool,
-    /// Map time and play state to carry on from when the next session loads (set by the app).
-    pub resume: Option<(f32, bool)>,
-    /// Pick a new map when the session loads; a skin change keeps the one being played.
-    pub reroll_map: bool,
-    /// The .osu file the current session is playing.
-    pub resolved_map: Option<PathBuf>,
-    pub loading: bool,
-    pub session_error: String,
+    pub load: SessionLoad,
     /// The welcome card, opened again from the Guide button.
     pub show_guide: bool,
     /// The tour being shown and its step (`tour.rs`).
@@ -182,19 +236,17 @@ impl Studio {
         let (tx, rx) = channel();
         let cfg = Config::load();
         let skins = paths::detect_skins(&cfg.songs).into_iter().map(|(l, p)| (l, p.to_string_lossy().to_string())).collect();
-        let _ = paths::ensure_skin(std::path::Path::new(&cfg.skin)); // a skin of osu!lazer's database, copied out the first time
         let cfg_dock = (cfg.dock_open, cfg.dock_height);
         let cfg_zoom = cfg.anim_zoom;
         let mut s = Studio {
             mode: if std::env::var("SKIN_STUDIO_TAB").is_ok_and(|v| v == "skin") { Mode::Skin } else { Mode::Followpoints },
             skin_ed: Default::default(),
+            cfg_saved: cfg.clone(),
             cfg,
-            settings: presets::default_settings(),
+            settings: presets::startup(),
             path: None,
             dirty: false,
-            search: String::new(),
-            search_open: false,
-            search_focus: false,
+            search: Search::default(),
             frames: vec![],
             fps: 60.0,
             atlas: None,
@@ -204,13 +256,14 @@ impl Studio {
             tab: match std::env::var("SKIN_STUDIO_TAB").unwrap_or_default().as_str() {
                 "timing" => Tab::Timing,
                 "look" => Tab::Look,
-                "preview" => Tab::Preview,
+                "gameplay" => Tab::Gameplay,
                 _ => Tab::Animation,
             },
             bufs: HashMap::new(),
             status: String::new(),
-            status_shown: String::new(),
-            status_at: std::time::Instant::now(),
+            gpu_info: String::new(),
+            open_settings: std::env::var("SKIN_STUDIO_OPEN").is_ok_and(|v| v == "settings"),
+            toast: Toast { shown: String::new(), at: Instant::now() },
             regen_pending: true,
             regen_busy: false,
             last_regen: Instant::now() - std::time::Duration::from_secs(1),
@@ -218,32 +271,24 @@ impl Studio {
             history: vec![],
             hist_confirm: None,
             import: ImportState::default(),
-            anim_pos: 0.0,
-            logo_tex: None,
-            logo_px: 0,
-            logo_pressed: None,
-            sfx: preview_window::sfx::Sfx::new(),
-            logo_sound: None,
-            logo_warm: None,
+            anim: AnimPreview {
+                pos: 0.0,
+                speed: 1.0,
+                zoom: cfg_zoom,
+                limit: (900.0, 900.0),
+                last: Instant::now(),
+                scrub: false,
+                playing: true,
+                tex: None,
+                idx: usize::MAX,
+                gen: 0,
+            },
+            logo: Logo { tex: None, px: 0, pressed: None, sfx: preview_window::sfx::Sfx::new(), sound: None, warm: None },
             skin_folder: Default::default(),
             motion: crate::motion::MotionState::from_config(&cfg_dock),
-            anim_speed: 1.0,
-            anim_zoom: cfg_zoom,
             ui_now: 1.0,
             ui_pending: None,
-            anim_limit: (900.0, 900.0),
-            anim_last: Instant::now(),
-            anim_scrub: false,
-            anim_playing: true,
-            anim_tex: None,
-            anim_idx: usize::MAX,
-            anim_gen: 0,
-            load_session: true,
-            resume: None,
-            reroll_map: true,
-            resolved_map: None,
-            loading: false,
-            session_error: String::new(),
+            load: SessionLoad { pending: Some(Reload::NewMap), ..Default::default() },
             show_guide: false,
             tour: None,
             element_preview: None,
@@ -278,22 +323,22 @@ impl Studio {
         // for looking at the skin editor without clicking through it: SKIN_STUDIO_EDIT is a skin folder, SKIN_STUDIO_EDIT_PIC part of a name
         if let Ok(dir) = std::env::var("SKIN_STUDIO_EDIT") {
             if s.skin_ed.open_skin(std::path::Path::new(&dir)).is_ok() {
-                let (tx0, c0) = (s.tx.clone(), s.ctx.clone());
-                s.skin_ed.load_thumbs(&tx0, &c0);
+                let tx0 = s.tx.clone();
+                s.skin_ed.load_thumbs(&tx0);
                 let pic = std::env::var("SKIN_STUDIO_EDIT_PIC").unwrap_or_default().to_lowercase();
                 if let Some(f) = s.skin_ed.files.iter().find(|f| !pic.is_empty() && f.name.to_lowercase().contains(&pic)).map(|f| f.path.clone()) {
-                    let (tx, c) = (s.tx.clone(), s.ctx.clone());
-                    let _ = s.skin_ed.open_picture(&f, Some((&tx, &c)));
+                    let tx = s.tx.clone();
+                    let _ = s.skin_ed.open_picture(&f, Some(&tx));
                     if let Ok(v) = std::env::var("SKIN_STUDIO_EDIT_DEBAND") {
                         // "strength,grain"
                         let mut it = v.split(',').map(|x| x.trim().parse::<f32>().unwrap_or(0.0));
-                        s.skin_ed.ops = vec![engine::edit::Op::deband(it.next().unwrap_or(0.8), it.next().unwrap_or(0.0))];
-                        s.skin_ed.recompute(&tx, &c);
+                        s.skin_ed.set_ops(vec![engine::edit::Op::deband(it.next().unwrap_or(0.8), it.next().unwrap_or(0.0))]);
+                        s.skin_ed.recompute(&tx);
                     }
                     if std::env::var("SKIN_STUDIO_EDIT_OPS").is_ok() {
                         use engine::edit::{Op, Resample};
-                        s.skin_ed.ops = vec![Op::Resize { w: 256, h: 256, mode: Resample::Crisp }, Op::Adjust { brightness: 0.0, contrast: 0.1, saturation: 0.2, hue: 20.0 }, Op::deband(0.6, 0.0)];
-                        s.skin_ed.recompute(&tx, &c);
+                        s.skin_ed.set_ops(vec![Op::Resize { w: 256, h: 256, mode: Resample::Crisp }, Op::Adjust { brightness: 0.0, contrast: 0.1, saturation: 0.2, hue: 20.0 }, Op::deband(0.6, 0.0)]);
+                        s.skin_ed.recompute(&tx);
                     }
                 }
                 // SKIN_STUDIO_EDIT_PAGE=pictures|edits|scan|ini|output|create opens that page, SKIN_STUDIO_SCAN=1 scans the skin first, and
@@ -307,13 +352,19 @@ impl Studio {
                 }
                 use crate::skin_editor::SkinPage as P;
                 match std::env::var("SKIN_STUDIO_EDIT_PAGE").unwrap_or_default().as_str() {
-                    "pictures" => s.skin_ed.page = P::Pictures,
+                    "elements" => s.skin_ed.page = P::Elements,
                     "edits" => s.skin_ed.page = P::Edits,
                     "scan" => s.skin_ed.page = P::Scan,
                     "ini" => s.skin_ed.page = P::Ini,
                     "output" => s.skin_ed.page = P::Output,
+                    "mix" => s.skin_ed.page = P::Mix,
                     "create" => s.skin_ed.page = P::Create,
                     _ => {}
+                }
+                // SKIN_STUDIO_MIX=skin folder|group,group: the Mix page takes parts from that skin, with those groups open and chosen
+                if let Ok(v) = std::env::var("SKIN_STUDIO_MIX") {
+                    let (src, groups) = v.split_once('|').unwrap_or((v.as_str(), ""));
+                    s.with_editor(|ed, h| crate::skin_mix::take_from(ed, h, std::path::PathBuf::from(src), groups));
                 }
             }
         }
@@ -364,13 +415,13 @@ impl Studio {
     /// sounds fall back to (the same order the preview uses). `None` when neither has it.
     pub fn skin_hitsound(&mut self) -> Option<PathBuf> {
         let key = (self.cfg.skin.clone(), self.cfg.sound_skin.clone());
-        if let Some((k, found)) = &self.logo_sound {
+        if let Some((k, found)) = &self.logo.sound {
             if *k == key {
                 return found.clone();
             }
         }
         let found = find_hitsound(&key.0, &key.1);
-        self.logo_sound = Some((key, found.clone()));
+        self.logo.sound = Some((key, found.clone()));
         found
     }
 
@@ -378,35 +429,53 @@ impl Studio {
     /// does not have to (it is cheap to call every frame).
     pub fn warm_logo_sound(&mut self) {
         let same = |k: &(String, String)| k.0 == self.cfg.skin && k.1 == self.cfg.sound_skin;
-        if self.logo_sound.as_ref().is_some_and(|(k, _)| same(k)) || self.logo_warm.as_ref().is_some_and(same) {
+        if self.logo.sound.as_ref().is_some_and(|(k, _)| same(k)) || self.logo.warm.as_ref().is_some_and(same) {
             return;
         }
         let key = (self.cfg.skin.clone(), self.cfg.sound_skin.clone());
-        self.logo_warm = Some(key.clone());
-        self.sfx.warm();
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        self.logo.warm = Some(key.clone());
+        self.logo.sfx.warm();
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
             let found = find_hitsound(&key.0, &key.1);
             let clip = found.as_deref().and_then(preview_window::sfx::decode_file);
             let _ = tx.send(Msg::LogoSound(key, found, clip));
-            ctx.request_repaint();
         });
     }
 
     /// The folder of the skin picked for the followpoint preview, if it is one (not Argon).
+    /// Writes the app's settings when they changed. Called once a frame, so no change waits on a save that was forgotten.
+    pub fn save_config(&mut self) {
+        if self.cfg != self.cfg_saved {
+            self.cfg.save();
+            self.cfg_saved = self.cfg.clone();
+        }
+    }
+
+    pub fn request_reload(&mut self, r: Reload) {
+        self.load.pending = self.load.pending.max(Some(r));
+    }
+
+    /// The skin open in the skin editor changed on disk: when the preview plays it, it is loaded again (on the same map).
+    pub fn editor_skin_changed(&mut self) {
+        if self.skin_ed.dir.is_some() && self.skin_ed.dir == self.current_skin_folder() {
+            self.request_reload(Reload::SameMap);
+        }
+    }
+
     pub fn current_skin_folder(&self) -> Option<PathBuf> {
         if self.cfg.skin.is_empty() || self.cfg.skin == "argon" {
             return None;
         }
-        // worked out once per picked skin: copying a skin out of lazer's database takes tens of milliseconds, and this is asked every frame
+        // (worked out once per picked skin: this is asked every frame)
         if let Some((k, v)) = &*self.skin_folder.borrow() {
             if *k == self.cfg.skin {
                 return v.clone();
             }
         }
         let p = PathBuf::from(&self.cfg.skin);
-        let _ = paths::ensure_skin(&p); // a skin of osu!lazer's database is copied out first
-        let found = p.is_dir().then_some(p);
+        // (a skin of osu!lazer's database is edited in the folder it is copied out to)
+        let found = game::realm::skin_copy_dir(&p).or_else(|| p.is_dir().then_some(p));
         *self.skin_folder.borrow_mut() = Some((self.cfg.skin.clone(), found.clone()));
         found
     }
@@ -450,39 +519,39 @@ impl Studio {
             mix: self.mix(),
             // (looked up on the worker once the map is known)
             stars: None,
+            map_offset_ms: 0.0,
         }
     }
 
     /// Start loading the map and skin on a worker thread; `ss` is the pixels per view unit it should be rasterized for, `gpu` where
     /// it is drawn (device, queue, surface format and size). True when another map is coming (not the same one with a new skin).
     pub fn start_session_load(&mut self, ss: f32, gpu: (wgpu::Device, wgpu::Queue, wgpu::TextureFormat, (u32, u32))) -> bool {
-        self.load_session = false;
-        self.session_error.clear();
-        self.loading = true;
+        let reload = self.load.pending.take();
+        self.load.error.clear();
+        self.load.loading = true;
         // a skin change keeps the map that is playing; only a request for another map picks one
-        let keep = (!self.reroll_map).then(|| self.resolved_map.clone()).flatten();
+        let keep = (reload != Some(Reload::NewMap)).then(|| self.load.map.clone()).flatten();
         let keep_same = keep.is_some();
-        self.reroll_map = false;
         let spec = keep.map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|| self.cfg.map.clone());
         let songs = self.cfg.songs.clone();
         let library = self.cfg.library.clone();
         let stars = paths::star_range(self.cfg.stars_min, self.cfg.stars_max);
         let mut template = self.session_config(PathBuf::new());
         // only when the same map is kept; a new map starts from its beginning
-        template.resume = if keep_same { self.resume } else { None };
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        template.resume = if keep_same { self.load.resume } else { None };
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let r = paths::ensure_skin(&template.skin)
-                .and_then(|_| paths::resolve_map(&spec, if songs.is_empty() { None } else { Some(&songs) }, &library, stars))
+            let r = paths::resolve_map(&spec, if songs.is_empty() { None } else { Some(&songs) }, &library, stars)
                 .and_then(|map| {
                     let mut cfg = template;
-                    cfg.stars = paths::map_stars(&map, &songs);
+                    let (stars, offset) = paths::map_facts(&map, &songs).unwrap_or((None, 0.0));
+                    cfg.stars = stars;
+                    cfg.map_offset_ms = offset;
                     cfg.map = map;
                     session::prepare(cfg, ss)
                 })
                 .map(|p| Box::new(Session::finish(p, gpu.0, gpu.1, gpu.2, gpu.3)));
             let _ = tx.send(Msg::Loaded(r));
-            ctx.request_repaint();
         });
         !keep_same
     }
@@ -506,23 +575,19 @@ impl Studio {
         self.last_regen = Instant::now();
         let settings = self.settings.clone();
         let cs_ar = self.map_cs_ar;
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
+        let tx = self.tx.clone();
         std::thread::spawn(move || {
-            let parsed = Settings::from_json(&settings);
-            let frames = engine::gen::build_frames(&parsed, 1, &Default::default());
+            let frames = engine::gen::build_frames(&settings, 1, &Default::default());
             // the live views show the line as it would look on the map being played: CS and AR decide the spacing
-            let atlas = match (parsed.is_seamless(), cs_ar) {
+            let atlas = match (settings.is_seamless(), cs_ar) {
                 (true, Some((cs, ar))) => {
-                    let mut matched = settings.clone();
-                    matched["sl_cs"] = json!(cs);
-                    matched["sl_ar"] = json!(ar);
-                    let f = engine::gen::build_frames(&Settings::from_json(&matched), 1, &Default::default());
-                    Atlas::from_frames(&f, parsed.fps)
+                    let matched = Settings { sl_cs: cs, sl_ar: ar, ..settings.clone() };
+                    let f = engine::gen::build_frames(&matched, 1, &Default::default());
+                    Atlas::from_frames(&f, settings.fps)
                 }
-                _ => Atlas::from_frames(&frames, parsed.fps),
+                _ => Atlas::from_frames(&frames, settings.fps),
             };
-            let _ = tx.send(Msg::Frames { frames, atlas: Arc::new(atlas), fps: parsed.fps });
-            ctx.request_repaint();
+            let _ = tx.send(Msg::Frames { frames, atlas: Arc::new(atlas), fps: settings.fps });
         });
     }
 
@@ -539,26 +604,23 @@ impl Studio {
                     self.atlas_gen += 1;
                 }
                 Msg::Loaded(Ok(s)) => {
-                    self.resolved_map = Some(s.map_path.clone());
+                    self.load.map = Some(s.map_path.clone());
                     loaded = Some(s);
                 }
                 Msg::Loaded(Err(e)) => {
-                    self.loading = false;
-                    self.session_error = e;
+                    self.load.loading = false;
+                    self.load.error = e;
                 }
-                Msg::Status(s) => {
-                    self.maps.fetching = false;
-                    self.status = s;
-                }
+                Msg::Status(s) => self.status = s,
                 Msg::MapIndex(lib, r) => self.maps.built(lib, r),
                 Msg::MapThumb(key, img) => self.maps.got_thumb(&self.ctx, key, img),
                 Msg::SkinResult(gen, img, dims, display) => self.skin_ed.got_result(gen, img, dims, Some(display)),
                 Msg::LogoSound(key, path, clip) => {
                     if let Some(p) = &path {
-                        self.sfx.insert(p, clip);
+                        self.logo.sfx.insert(p, clip);
                     }
-                    self.logo_sound = Some((key, path));
-                    self.logo_warm = None;
+                    self.logo.sound = Some((key, path));
+                    self.logo.warm = None;
                 }
                 Msg::SkinThumb(gen, path, dims, size, rgba) => self.skin_ed.got_thumb(&self.ctx, gen, path, dims, size, rgba),
                 Msg::SkinScanDone(report) => {
@@ -568,14 +630,14 @@ impl Studio {
                     self.status = msg;
                 }
                 Msg::SkinReloadFiles { msg, modified, resolved_downscale } => {
-                    self.skin_ed.after_disk_mutation(&modified, resolved_downscale.as_deref(), &self.tx, &self.ctx);
-                    if self.skin_ed.dir.is_some() && self.skin_ed.dir == self.current_skin_folder() {
-                        self.load_session = true;
-                        self.reroll_map = false;
-                    }
+                    self.skin_ed.after_disk_mutation(&modified, resolved_downscale.as_deref(), &self.tx);
+                    self.editor_skin_changed();
                     self.status = msg;
                 }
                 Msg::HistoryChanged => self.reload_history(),
+                Msg::MixSide { gen, side, result } => crate::skin_mix::got_side(&mut self.skin_ed, gen, side, result),
+                Msg::MixThumb { gen, side, part, size, rgba } => self.with_editor(|ed, h| crate::skin_mix::got_thumb(ed, h, gen, side, part, size, rgba)),
+                Msg::MixDone(r) => self.with_editor(|ed, h| crate::skin_mix::got_done(ed, h, r)),
                 Msg::ImportDone(r) => {
                     self.import.running = false;
                     match r {
@@ -599,290 +661,11 @@ impl Studio {
         loaded
     }
 
-    fn picked(&mut self, kind: PickKind, p: PathBuf) {
-        let ps = p.to_string_lossy().to_string();
-        match kind {
-            PickKind::SkinEditSkinFolder if !crate::skin_editor::skins_inside(&p).is_empty() => {
-                // a folder of skins (osu!stable's Skins folder): offer them in the Skin list rather than opening thousands of pictures as one skin
-                let inside = crate::skin_editor::skins_inside(&p);
-                let n = inside.len();
-                for q in inside.into_iter().rev() {
-                    let qs = q.to_string_lossy().to_string();
-                    if !self.skins.iter().any(|(_, s)| *s == qs) {
-                        let name = q.file_name().map(|x| x.to_string_lossy().to_string()).unwrap_or_default();
-                        self.skins.insert(0, (name, qs));
-                    }
-                }
-                self.skin_ed.page = crate::skin_editor::SkinPage::Pictures;
-                self.status = format!("That folder holds {n} skins: choose one from the Skin list");
-            }
-            PickKind::SkinEditSkin | PickKind::SkinEditSkinFolder => match self.skin_ed.open_skin(&p) {
-                Ok(()) => {
-                    let (tx, c) = (self.tx.clone(), self.ctx.clone());
-                    self.skin_ed.load_thumbs(&tx, &c);
-                    self.status = format!("{} pictures", self.skin_ed.files.len());
-                }
-                Err(e) => self.status = e,
-            },
-            PickKind::SkinEditPicture => {
-                let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-                if let Err(e) = self.skin_ed.open_picture(&p, Some((&tx, &ctx))) {
-                    self.status = e;
-                }
-            }
-            PickKind::SkinEditSaveAs => match self.skin_ed.save_as(&p) {
-                Ok(()) => self.status = format!("Saved {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
-                Err(e) => self.status = format!("Could not save: {e}"),
-            },
-            PickKind::OpenSettings => match load_settings_file(&p) {
-                Ok(v) => {
-                    // Switching documents: clear undo/redo so Ctrl+Z cannot restore a previous file's JSON under the new path.
-                    self.motion.clear_history();
-                    self.settings = v;
-                    self.path = Some(p.clone());
-                    self.cfg.settings = ps;
-                    self.cfg.save();
-                    self.bufs.clear();
-                    self.regen_pending = true;
-                    self.dirty = false;
-                }
-                Err(e) => self.status = e,
-            },
-            PickKind::SaveSettings => self.save_to(p),
-            PickKind::CustomImage => {
-                self.motion.remember(&self.settings);
-                self.settings["image"] = json!(ps);
-                // the canvas follows the picture: room to slide across and for blur or outline around it
-                if let Ok(sp) = engine::sources::load_png(&p) {
-                    self.settings["width"] = json!((sp.w * 3).max(100) as i64);
-                    self.settings["height"] = json!((sp.h * 2).max(50) as i64);
-                }
-                self.bufs.clear();
-                self.edited();
-            }
-            PickKind::Skin | PickKind::SkinFolder => {
-                if !self.skins.iter().any(|(_, q)| *q == ps) {
-                    self.skins.insert(0, (label(&ps), ps.clone()));
-                }
-                self.cfg.skin = ps;
-                self.cfg.save();
-                self.load_session = true;
-            }
-            PickKind::SoundSkin | PickKind::SoundSkinFolder => {
-                self.cfg.sound_skin = ps;
-                self.cfg.save();
-                self.load_session = true;
-            }
-            PickKind::Map => {
-                self.maps.fetching = false;
-                self.maps.open = false;
-                self.cfg.map = ps;
-                self.cfg.save();
-                self.reroll_map = true;
-                self.load_session = true;
-            }
-            PickKind::Songs => {
-                self.cfg.songs = ps;
-                self.cfg.save();
-                self.maps.forget_stable();
-                // the osu!stable install above it may have skins of its own
-                self.skins = paths::detect_skins(&self.cfg.songs).into_iter().map(|(l, p)| (l, p.to_string_lossy().to_string())).collect();
-                self.reroll_map = true;
-                self.load_session = true;
-            }
-            PickKind::ImportDir => self.import.folder = ps,
-            PickKind::CreatorImage(i) | PickKind::CreatorFont(i) => {
-                let cr = &mut self.skin_ed.creator;
-                let before = cr.doc.clone();
-                if let Some(l) = cr.doc.layers.get_mut(i) {
-                    match &mut l.shape {
-                        engine::create::Shape::Image { path, .. } if matches!(kind, PickKind::CreatorImage(_)) => *path = ps,
-                        engine::create::Shape::Text { font, .. } if matches!(kind, PickKind::CreatorFont(_)) => *font = engine::create::TextFont::File(ps),
-                        _ => {}
-                    }
-                }
-                if cr.doc != before {
-                    cr.push_undo(before, false);
-                    cr.dirty = true;
-                    cr.invalidate();
-                }
-            }
-            PickKind::ExportDir => self.export.picked(p),
-        }
-    }
-
-    pub fn pick(&self, kind: PickKind) {
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        let songs = (!self.cfg.songs.is_empty()).then(|| PathBuf::from(&self.cfg.songs));
-        std::thread::spawn(move || {
-            let r = match kind {
-                PickKind::SkinEditSkin => rfd::FileDialog::new().set_title("Open a skin (.osk or .zip)").add_filter("skin", &["osk", "zip"]).pick_file(),
-                PickKind::SkinEditSkinFolder => rfd::FileDialog::new().set_title("Open a skin folder").pick_folder(),
-                PickKind::SkinEditPicture => rfd::FileDialog::new().set_title("Open a picture").add_filter("PNG image", &["png"]).pick_file(),
-                PickKind::SkinEditSaveAs => rfd::FileDialog::new().set_title("Save the picture as").add_filter("PNG image", &["png"]).save_file(),
-                PickKind::OpenSettings => rfd::FileDialog::new().set_title("Open settings").add_filter("settings", &["json"]).pick_file(),
-                PickKind::SaveSettings => rfd::FileDialog::new().set_title("Save settings").set_file_name("followpoint-settings.json").add_filter("settings", &["json"]).save_file(),
-                PickKind::CustomImage => rfd::FileDialog::new().set_title("Choose the image").add_filter("PNG image", &["png"]).pick_file(),
-                PickKind::Skin => rfd::FileDialog::new().set_title("Choose a skin (.osk or .zip)").add_filter("skin", &["osk", "zip"]).pick_file(),
-                PickKind::SkinFolder => rfd::FileDialog::new().set_title("Choose a skin folder").pick_folder(),
-                PickKind::SoundSkin => rfd::FileDialog::new().set_title("Skin to take hit sounds from").add_filter("skin", &["osk", "zip"]).pick_file(),
-                PickKind::SoundSkinFolder => rfd::FileDialog::new().set_title("Skin folder to take hit sounds from").pick_folder(),
-                PickKind::Map => {
-                    let mut d = rfd::FileDialog::new().set_title("Choose a beatmap").add_filter("osu! beatmap or archive", &["osu", "osz", "olz"]);
-                    if let Some(p) = songs {
-                        d = d.set_directory(p);
-                    }
-                    d.pick_file()
-                }
-                PickKind::Songs => rfd::FileDialog::new().set_title("Choose your osu! Songs folder").pick_folder(),
-                PickKind::ExportDir => rfd::FileDialog::new().set_title("Export followpoint images to").pick_folder(),
-                PickKind::ImportDir => rfd::FileDialog::new().set_title("Folder with followpoint-N.png files").pick_folder(),
-                PickKind::CreatorImage(_) => rfd::FileDialog::new().set_title("Choose a picture for the layer").add_filter("PNG image", &["png"]).pick_file(),
-                PickKind::CreatorFont(_) => rfd::FileDialog::new().set_title("Choose a font").add_filter("font", &["ttf", "otf"]).pick_file(),
-            };
-            if let Some(p) = r {
-                let _ = tx.send(Msg::Picked(kind, p));
-                ctx.request_repaint();
-            }
-        });
-    }
-
-    pub fn save(&mut self) {
-        match self.path.clone() {
-            Some(p) => self.save_to(p),
-            None => self.pick(PickKind::SaveSettings),
-        }
-    }
-
-    fn save_to(&mut self, p: PathBuf) {
-        match save_settings_file(&p, &self.settings) {
-            Ok(()) => {
-                self.path = Some(p.clone());
-                self.dirty = false;
-                self.cfg.settings = p.to_string_lossy().to_string();
-                self.cfg.save();
-                if let Some(d) = paths::config_dir() {
-                    state::history_add(&d, &self.settings, None);
-                }
-                self.reload_history();
-                self.status = format!("Saved {}", p.display());
-            }
-            Err(e) => self.status = e,
-        }
-    }
-
-    /// Play a different, random map.
-    pub fn new_map(&mut self) {
-        self.cfg.map = "random".into();
-        self.cfg.save();
-        self.reroll_map = true;
-        self.load_session = true;
-    }
-
-    pub fn new_settings(&mut self) {
-        self.motion.remember(&self.settings);
-        self.settings = presets::default_settings();
-        self.path = None;
-        self.bufs.clear();
-        self.edited();
-        self.status = "Reset to new settings (Ctrl+Z to undo)".into();
-    }
-
-    /// Opens the export window.
-    pub fn export(&mut self) {
-        self.export.show(&self.cfg.export_recent, &self.skins);
-    }
-
-    /// Exports the frames into `dir` with the options of the export window, on a worker; the window closes.
-    pub fn export_to(&mut self, dir: PathBuf) {
-        let s = dir.to_string_lossy().to_string();
-        self.cfg.export_recent.retain(|r| r != &s);
-        self.cfg.export_recent.insert(0, s);
-        self.cfg.export_recent.truncate(4);
-        self.cfg.save();
-        self.export.open = false;
-        let (clean, open) = (self.cfg.export_clean, self.cfg.export_open);
-        let set_fps = self.cfg.export_set_fps && dir.join("skin.ini").is_file();
-        let settings = self.settings.clone();
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let fps = state::fmt_num(&settings["fps"]);
-            let msg = match export(&settings, &dir, clean) {
-                Ok((n, removed)) => {
-                    if let Some(d) = paths::config_dir() {
-                        state::history_add(&d, &settings, None);
-                    }
-                    let _ = tx.send(Msg::HistoryChanged);
-                    let mut msg = format!("Exported {n} images to {}.", dir.display());
-                    if removed > 0 {
-                        msg += &format!(" Removed {removed} old frames.");
-                    }
-                    if set_fps {
-                        match crate::export::set_ini_framerate(&dir, &fps) {
-                            Ok(()) => msg += &format!(" skin.ini now has AnimationFramerate: {fps}."),
-                            Err(e) => msg += &format!(" {e}"),
-                        }
-                    } else {
-                        msg += &format!(" Set AnimationFramerate: {fps} in skin.ini.");
-                    }
-                    if open {
-                        crate::export::open_path(&dir);
-                    }
-                    msg
-                }
-                Err(e) => e,
-            };
-            let _ = tx.send(Msg::Status(msg));
-            ctx.request_repaint();
-        });
-    }
-
-    /// Opens the export window for the skin open in the skin editor.
-    pub fn export_skin(&mut self) {
-        let Some(dir) = self.skin_ed.dir.clone() else { return };
-        let name = Some(self.skin_ed.ini.name.trim().to_string()).filter(|n| !n.is_empty()).or_else(|| self.skin_ed.packed_from.as_deref().or(Some(dir.as_path())).and_then(|p| p.file_stem()).map(|n| n.to_string_lossy().to_string())).unwrap_or_default();
-        let ed = &self.skin_ed;
-        let unsaved = ed.dirty || ed.ini.dirty || ed.creator.dirty || ed.has_stash();
-        self.export.show_skin(&self.cfg.osk_recent, name, ed.pack_size(), unsaved);
-    }
-
-    /// Packs the skin open in the skin editor into an .osk in `dir` with the options of the export window, on a worker.
-    pub fn export_skin_to(&mut self, dir: PathBuf) {
-        let Some(skin) = self.skin_ed.dir.clone() else { return };
-        let s = dir.to_string_lossy().to_string();
-        self.cfg.osk_recent.retain(|r| r != &s);
-        self.cfg.osk_recent.insert(0, s);
-        self.cfg.osk_recent.truncate(4);
-        self.cfg.save();
-        self.export.open = false;
-        let dest = dir.join(self.export.osk_name());
-        let (open, import) = (self.cfg.export_open, self.cfg.osk_import);
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        self.status = format!("Packing {}...", dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-        let filling = self.skin_ed.filling();
-        std::thread::spawn(move || {
-            // (a skin still being filled is finished first)
-            let finished = filling.map(|f| f.finish()).unwrap_or(Ok(()));
-            let msg = match finished.and_then(|_| crate::skin_editor::SkinEditor::pack_osk(&skin, &dest)) {
-                Ok(n) => {
-                    if open {
-                        crate::export::open_path(&dir);
-                    }
-                    if import {
-                        crate::export::open_path(&dest);
-                    }
-                    format!("Packed {n} files into {}.", dest.display())
-                }
-                Err(e) => format!("Could not pack the skin: {e}"),
-            };
-            let _ = tx.send(Msg::Status(msg));
-            ctx.request_repaint();
-        });
-    }
-
     pub fn apply_effect(&mut self, name: &str) {
         self.motion.remember(&self.settings);
-        presets::apply_effect(&mut self.settings, name);
+        let mut v = self.settings.to_json();
+        presets::apply_effect(&mut v, name);
+        self.settings = Settings::from_json(&v);
         self.bufs.clear();
         self.edited();
     }
@@ -894,137 +677,21 @@ impl Studio {
         self.edited();
     }
 
-    pub fn is_seamless(&self) -> bool {
-        self.settings["preset"].as_str() == Some(SEAMLESS)
-    }
-
-    pub fn run_import(&mut self) {
-        let folder = self.import.folder.clone();
-        let fps = self.import.fps.trim().parse::<f32>().ok();
-        self.import.running = true;
-        self.import.report = "Analyzing...".into();
-        let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
-        std::thread::spawn(move || {
-            let sprite = paths::config_dir().unwrap_or_else(std::env::temp_dir).join("imported-sprite.png");
-            if let Some(d) = sprite.parent() {
-                let _ = std::fs::create_dir_all(d);
-            }
-            let r = engine::analyze::analyze(Path::new(&folder), fps, &sprite);
-            let _ = tx.send(Msg::ImportDone(r));
-            ctx.request_repaint();
-        });
-    }
-
-    pub fn use_import(&mut self) {
-        if let Some(v) = self.import.result.clone() {
-            self.motion.remember(&self.settings);
-            self.settings = state::migrate(v);
-            self.path = None;
-            self.bufs.clear();
-            self.edited();
-            self.tab = Tab::Animation;
-        }
-    }
-
-    pub fn load_history(&mut self, id: &str) {
-        if let Some(h) = self.history.iter().find(|h| h.id == id).cloned() {
-            self.motion.remember(&self.settings);
-            self.settings = state::migrate(h.settings);
-            self.path = None;
-            self.bufs.clear();
-            self.edited();
-            self.tab = Tab::Animation;
-        }
-    }
-
-    pub fn delete_history(&mut self, id: &str) {
-        if let Some(d) = paths::config_dir() {
-            state::history_delete(&d, id);
-        }
-        self.reload_history();
-    }
-
-    pub fn add_history(&mut self) {
-        if let Some(d) = paths::config_dir() {
-            state::history_add(&d, &self.settings, None);
-        }
-        self.reload_history();
-    }
-
-    /// Set one top-level setting from edited text (and fix up the buffer when it was out of range).
-    pub fn set_field(&mut self, id: &str, text: &str) {
+    /// Changes the settings with `f` (kept in range, and undone in one step with the changes just before it).
+    pub fn edit(&mut self, f: impl FnOnce(&mut Settings)) {
         let before = self.settings.clone();
-        if state::set_field(&mut self.settings, id, text) {
+        f(&mut self.settings);
+        self.settings.sanitize();
+        if self.settings != before {
             self.motion.remember_coalesced(&before);
-            if id == "fps" && self.settings["fps"].as_f64().unwrap_or(0.0) > engine::settings::MAX_FPS as f64 {
-                self.settings["fps"] = json!(engine::settings::MAX_FPS as f64);
-                self.bufs.remove(id);
-            }
             self.edited();
         }
     }
-}
-
-pub fn label(p: &str) -> String {
-    Path::new(p).file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string())
-}
-
-fn write_png(path: &Path, w: usize, h: usize, rgba: &[u8]) -> Result<(), String> {
-    let file = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut enc = png::Encoder::new(std::io::BufWriter::new(file), w as u32, h as u32);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    enc.write_header().map_err(|e| e.to_string())?.write_image_data(rgba).map_err(|e| e.to_string())
-}
-
-/// Writes the frames into `dir` in the sizes the settings ask for; with `clean`, the followpoint frames already there that this did
-/// not write again (those of an earlier, longer animation, or of a size not exported now) are removed. Gives (written, removed).
-pub fn export(settings: &Value, dir: &Path, clean: bool) -> Result<(usize, usize), String> {
-    let parsed = Settings::from_json(settings);
-    let sizes: &[(usize, &str)] = match settings["export"].as_str().unwrap_or("1x") {
-        "2x" => &[(2, "@2x")],
-        "both" => &[(1, ""), (2, "@2x")],
-        _ => &[(1, "")],
-    };
-    let mut written = std::collections::HashSet::new();
-    for (scale, suffix) in sizes {
-        let frames = engine::gen::build_frames(&parsed, *scale, &Default::default());
-        for (i, f) in frames.iter().enumerate() {
-            let name = format!("followpoint-{i}{suffix}.png");
-            let path = dir.join(&name);
-            match f {
-                Some(img) => write_png(&path, img.w, img.h, &img.to_straight_u8())?,
-                None => write_png(&path, 1, 1, &[0, 0, 0, 0])?,
-            }
-            written.insert(name);
-        }
-    }
-    let mut removed = 0;
-    if clean {
-        for p in crate::export::frame_files(dir) {
-            let name = p.file_name().map(|s| s.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-            if !written.contains(&name) && std::fs::remove_file(&p).is_ok() {
-                removed += 1;
-            }
-        }
-    }
-    Ok((written.len(), removed))
-}
-
-pub fn load_settings_file(path: &Path) -> Result<Value, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(state::migrate(v))
-}
-
-pub fn save_settings_file(path: &Path, v: &Value) -> Result<(), String> {
-    std::fs::write(path, serde_json::to_string_pretty(v).map_err(|e| e.to_string())?).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// The hit sound of a skin: its own `normal-hitnormal` when it has one, else the one of the skin the hit sounds fall back to.
 fn find_hitsound(skin: &str, sound_skin: &str) -> Option<PathBuf> {
     let skin_path = PathBuf::from(if skin.is_empty() { "argon" } else { skin });
-    let _ = paths::ensure_skin(&skin_path); // a skin of osu!lazer's database is copied out first
     let mut skins: Vec<game::skin::Skin> = vec![];
     if let Ok(s) = game::skin::Skin::open(&skin_path) {
         if s.style == game::skin::Style::Legacy {

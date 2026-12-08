@@ -7,6 +7,7 @@ pub mod deband;
 pub mod edit;
 pub mod elements;
 pub mod gen;
+pub mod gpu;
 pub mod img;
 pub mod keys;
 pub mod lazer;

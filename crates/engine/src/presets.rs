@@ -22,6 +22,11 @@ pub fn default_settings() -> Value {
     data()["startup"].clone()
 }
 
+/// `default_settings`, read.
+pub fn startup() -> crate::settings::Settings {
+    crate::settings::Settings::from_json(&default_settings())
+}
+
 /// Neutral settings (a static line): what missing keys and effect presets are built on.
 pub fn base_settings() -> Value {
     data()["default"].clone()
@@ -75,40 +80,18 @@ pub fn apply_effect(s: &mut Value, name: &str) {
     }
 }
 
-/// Make a property a list of `[time, value, easing]` keys whatever form it was stored in.
-pub fn keys_of(v: &Value) -> Vec<Value> {
-    match v.as_array() {
-        Some(a) if a.first().is_some_and(|k| k.is_array()) => a.clone(),
-        Some(a) if a.len() >= 2 => vec![json!([0, a[0], a.get(2).cloned().unwrap_or(json!("linear"))]), json!(["end", a[1], "linear"])],
-        _ => vec![json!([0, 0, "linear"])],
-    }
-}
-
-/// Color keys of the settings, from `color_keys` or the older start/end pair.
-pub fn color_keys_of(s: &Value) -> Vec<Value> {
-    if let Some(a) = s.get("color_keys").and_then(|v| v.as_array()).filter(|a| !a.is_empty()) {
-        return a.clone();
-    }
-    vec![
-        json!([0, s["color_start"].clone(), s.get("color_ease").cloned().unwrap_or(json!("linear"))]),
-        json!(["end", s["color_end"].clone(), "linear"]),
-    ]
-}
-
 /// A one-line description of settings, used as the default name of a history entry.
-pub fn summary(s: &Value) -> String {
-    let src = s["preset"].as_str().unwrap_or("?");
-    let src = if src == crate::settings::SEAMLESS { "Seamless line" } else { src };
+pub fn summary(s: &crate::settings::Settings) -> String {
+    let src = if s.is_seamless() { "Seamless line" } else { s.preset.as_str() };
     let mut bits = vec![src.to_string()];
-    let f = |k: &str| s[k].as_f64().unwrap_or(0.0);
-    if (s["speed"].as_f64().unwrap_or(1.0) - 1.0).abs() > 1e-9 {
-        bits.push(format!("speed x{}", f("speed")));
+    if (s.speed - 1.0).abs() > 1e-6 {
+        bits.push(format!("speed x{}", s.speed));
     }
-    if f("lead") != 0.0 || f("disappear") != 0.0 {
-        let d = if f("disappear") != 0.0 { format!("{}", f("disappear")) } else { "end".into() };
-        bits.push(format!("{}-{d}ms", f("lead")));
+    if s.lead != 0.0 || s.disappear != 0.0 {
+        let d = if s.disappear != 0.0 { format!("{}", s.disappear) } else { "end".into() };
+        bits.push(format!("{}-{d}ms", s.lead));
     }
-    bits.push(match s["export"].as_str().unwrap_or("1x") {
+    bits.push(match s.export.as_str() {
         "2x" => "@2x",
         "both" => "1x+@2x",
         _ => "1x",
@@ -130,6 +113,6 @@ mod tests {
         assert_eq!(s["window_mode"], "clamp");
         let parsed = crate::settings::Settings::from_json(&s);
         assert!(parsed.real_length() > 1000.0);
-        assert!(!summary(&s).is_empty());
+        assert!(!summary(&parsed).is_empty());
     }
 }

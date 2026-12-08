@@ -136,48 +136,37 @@ fn config_file() -> Option<PathBuf> {
     Some(config_dir()?.join("config.json"))
 }
 
-/// The skins of osu!lazer's own database, by the folder they are copied into when one is picked (it does not exist before).
+/// The skins of osu!lazer's own database, by their names (`realm::skin_path`: a skin is read where lazer keeps its files, and only
+/// copied out, to `realm::skin_copy_dir`, when the skin editor or the mixer opens it).
 static LAZER_SKINS: std::sync::Mutex<Vec<(PathBuf, PathBuf, game::realm::LazerSkin)>> = std::sync::Mutex::new(Vec::new());
 
 fn lazer_skins() -> Vec<(String, PathBuf)> {
-    use std::hash::{Hash, Hasher};
     let Some(dir) = game::realm::lazer_dir() else { return Vec::new() };
-    let Ok(mut skins) = game::realm::read_skins(&dir) else { return Vec::new() };
+    let Ok(lib) = game::realm::library(&dir) else { return Vec::new() };
+    let mut skins = lib.skins.clone();
     skins.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     let mut reg = LAZER_SKINS.lock().unwrap();
     reg.clear();
     let mut out = Vec::new();
     for s in skins {
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        let mut files = s.files.clone();
-        files.sort();
-        files.hash(&mut h);
-        let safe: String = s.name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).take(40).collect();
-        let folder = std::env::temp_dir().join("skinstudio").join("lazer-skins").join(format!("{}-{:08x}", safe.trim(), h.finish() as u32));
-        out.push((format!("{} (osu!lazer)", s.name), folder.clone()));
-        reg.push((folder, dir.clone(), s));
+        let name = game::realm::skin_path(&s);
+        out.push((format!("{} (osu!lazer)", s.name), name.clone()));
+        reg.push((name, dir.clone(), s));
     }
     out
 }
 
-/// Make sure the folder of a skin picked from osu!lazer's database exists (copying its files there the first time).
-pub fn ensure_skin(path: &std::path::Path) -> Result<(), String> {
-    let reg = LAZER_SKINS.lock().unwrap();
-    match reg.iter().find(|(f, _, _)| f == path) {
-        Some((f, dir, s)) => game::realm::materialize_skin(dir, s, f),
-        None => Ok(()),
-    }
-}
-
-/// A skin of osu!lazer's database that has not been copied out yet: what has to be copied (file in lazer's store, where it goes), so
-/// it can be opened at once and copied in the background. `None` for any other skin, or one copied before.
+/// A skin of osu!lazer's database (`realm::skin_path`) that has not been copied out yet: what has to be copied (file in lazer's store,
+/// where it goes), so it can be opened in the skin editor at once and copied in the background. `None` for any other skin, or one
+/// copied before.
 pub fn skin_copy_plan(path: &std::path::Path) -> Option<Vec<(PathBuf, PathBuf)>> {
     let reg = LAZER_SKINS.lock().unwrap();
-    let (f, dir, s) = reg.iter().find(|(f, _, _)| f == path)?;
-    (!game::realm::skin_copied(f)).then(|| game::realm::skin_copy_jobs(dir, s, f))
+    let (_, dir, s) = reg.iter().find(|(n, _, _)| n == path)?;
+    let dest = game::realm::skin_copy_dir(path)?;
+    (!game::realm::skin_copied(dir, s, &dest)).then(|| game::realm::skin_copy_jobs(dir, s, &dest))
 }
 
-/// The folders skins are kept in: lazer's exports and the Skins folder of every osu!stable install found.
+/// The folders skins are kept in: lazer's exports, the Skins folder of every osu!stable install found, and the skins made here.
 fn skin_dirs(songs: &str) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     if let Some(a) = env_path("APPDATA") {
@@ -187,7 +176,13 @@ fn skin_dirs(songs: &str) -> Vec<PathBuf> {
         dirs.push(h.join(".local/share/osu/exports"));
     }
     dirs.extend(stable_dirs(songs).into_iter().map(|d| d.join("Skins")));
+    dirs.extend(new_skins_dir());
     dirs
+}
+
+/// Where the skin mixer makes new skins (next to the settings).
+pub fn new_skins_dir() -> Option<PathBuf> {
+    Some(config_dir()?.join("new-skins"))
 }
 
 /// Where an .osk is usually saved, those of them that exist: osu!lazer's exports folder, the desktop, downloads.
@@ -210,10 +205,12 @@ pub fn skin_source(path: &str) -> &'static str {
     let p = std::path::Path::new(path);
     let name = |p: Option<&std::path::Path>| p.and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
     let parent = p.parent();
-    if name(parent) == "lazer-skins" && p.starts_with(std::env::temp_dir()) {
+    if game::realm::skin_copy_dir(p).is_some() {
         "lazer"
     } else if name(parent) == "exports" && name(parent.and_then(|q| q.parent())) == "osu" {
         "lazer export"
+    } else if name(parent) == "new-skins" && new_skins_dir().is_some_and(|d| parent == Some(d.as_path())) {
+        "made here"
     } else if name(parent) == "skins" {
         "stable"
     } else {
@@ -273,7 +270,7 @@ pub fn resolve_map(spec: &str, songs: Option<&str>, library: &str, stars: Option
                 return Err("osu!lazer's data folder was not found (set OSU_LAZER_DIR to it).".into());
             }
         }
-        let songs: PathBuf = songs.map(PathBuf::from).or_else(default_songs).ok_or("No Songs folder found: choose it, or pick a .osu, .osz or .olz file in the Preview section.")?;
+        let songs: PathBuf = songs.map(PathBuf::from).or_else(default_songs).ok_or("No Songs folder found: choose it, or pick a .osu, .osz or .olz file, in the Map menu over the view.")?;
         match stars {
             None => game::library::random_map(&songs, seed, None).map(|(p, _)| p),
             Some(range) => {
@@ -294,17 +291,20 @@ pub fn resolve_map(spec: &str, songs: Option<&str>, library: &str, stars: Option
     }
 }
 
-/// The star rating of a map (no mods), as osu!lazer or osu!stable worked it out, when either library has it.
-pub fn map_stars(osu: &Path, songs: &str) -> Option<f32> {
-    if let Some(s) = game::realm::lazer_dir().and_then(|dir| game::realm::stars_of(&dir, osu)) {
-        return Some(s);
+/// What osu!lazer or osu!stable knows of a map, when either library has it: its star rating (no mods) and the offset osu!lazer adds to
+/// its clock for it (minus the set's online offset, plus the player's own offset of the difficulty in lazer), in ms.
+pub fn map_facts(osu: &Path, songs: &str) -> Option<(Option<f32>, f32)> {
+    if let Some(f) = game::realm::lazer_dir().and_then(|dir| game::realm::lazer_map_of(&dir, osu)) {
+        return Some(f);
     }
     let songs_dir = if songs.is_empty() { default_songs()? } else { PathBuf::from(songs) };
     let db = stable_dirs(&songs_dir.to_string_lossy()).into_iter().map(|d| d.join("osu!.db")).find(|p| p.is_file())?;
-    game::library::stars_in_osu_db(&db, &songs_dir, osu)
+    game::library::stable_map_of(&db, &songs_dir, osu)
 }
 
-#[derive(Clone, Debug)]
+/// The app's own settings, kept in `config.json` (`load`, `save`). A key missing from the file takes its default.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub settings: String,
     /// "argon", "argon-pro" or a skin path
@@ -350,9 +350,15 @@ pub struct Config {
     pub stars_max: f32,
     /// Add the offset worked out from each map's music to the music offset (`preview_window::sync`; on by default).
     pub auto_offset: bool,
+    /// Draw with the more powerful of two graphics cards (a laptop's own, not the processor's; on by default). Read when the app starts.
+    pub high_performance_gpu: bool,
+    /// Run the heavy edits (blur, deband, denoise, anti-alias) on the graphics card when there is one (on by default).
+    pub gpu_edits: bool,
     /// The panel on the left (the settings of the Followpoints tab and the pages of the skin editor): shown or folded away.
     pub panel_open: bool,
-    /// The welcome card has been read and closed (it shows on the first start).
+    /// The welcome card has been read and closed (it shows on the first start). A configuration from before the card existed belongs
+    /// to someone who already knows their way around.
+    #[serde(default = "yes")]
     pub welcomed: bool,
     /// Of a map's beatmap skin, the preview uses its own colors (combo colors, slider border and slider body; on by default) and its
     /// own hitsounds (off by default).
@@ -365,8 +371,8 @@ pub struct Config {
     pub map_hit_volumes: bool,
     /// The size of the animation preview in the motion editor (screen pixels per pixel of the animation).
     pub anim_zoom: f32,
-    /// How the map browser is sorted (the name of a `maps::Sort`).
-    pub map_sort: String,
+    /// How the map browser is sorted.
+    pub map_sort: crate::maps::Sort,
     /// The map browser's order turned round.
     pub map_sort_reverse: bool,
     /// The export window: the folders exported to last (newest first), and its options (remove the frames an earlier, longer
@@ -413,6 +419,8 @@ impl Default for Config {
             stars_min: 0.0,
             stars_max: STARS_NO_MAX,
             auto_offset: true,
+            high_performance_gpu: true,
+            gpu_edits: true,
             panel_open: true,
             welcomed: false,
             map_colors: true,
@@ -421,7 +429,7 @@ impl Default for Config {
             hit_volume: 1.0,
             map_hit_volumes: true,
             anim_zoom: 1.0,
-            map_sort: "title".into(),
+            map_sort: crate::maps::Sort::Title,
             map_sort_reverse: false,
             export_recent: Vec::new(),
             export_clean: true,
@@ -433,132 +441,53 @@ impl Default for Config {
     }
 }
 
+fn yes() -> bool {
+    true
+}
+
 impl Config {
     pub fn load() -> Config {
-        let mut c = Config::default();
         // tests start from the defaults, whatever the real configuration holds
         if cfg!(test) {
-            return c;
+            return Config::default();
         }
-        let Some(text) = config_file().and_then(|f| std::fs::read_to_string(f).ok()) else { return c };
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return c };
-        let s = |k: &str, d: &mut String| {
-            if let Some(x) = v.get(k).and_then(|x| x.as_str()) {
-                *d = x.to_string();
-            }
-        };
-        s("settings", &mut c.settings);
-        s("skin", &mut c.skin);
-        s("sound_skin", &mut c.sound_skin);
-        s("map", &mut c.map);
-        s("songs", &mut c.songs);
-        s("library", &mut c.library);
-        if let Some(x) = v.get("volume").and_then(|x| x.as_f64()) {
-            c.volume = (x as f32).clamp(0.0, 1.0);
-        }
-        if let Some(b) = v.get("muted").and_then(|x| x.as_bool()) {
-            c.muted = b;
-        }
-        if let Some(x) = v.get("offset_ms").and_then(|x| x.as_f64()) {
-            c.offset_ms = (x as f32).clamp(-1000.0, 1000.0);
-        }
-        if let Some(x) = v.get("cursor_scale").and_then(|x| x.as_f64()) {
-            c.cursor_scale = (x as f32).clamp(0.3, 3.0);
-        }
-        for (k, d) in [("show_cursor", &mut c.show_cursor), ("pair_zoom", &mut c.pair_zoom), ("save_1x", &mut c.save_1x)] {
-            if let Some(b) = v.get(k).and_then(|x| x.as_bool()) {
-                *d = b;
-            }
-        }
-        if let Some(b) = v.get("hit_lighting").and_then(|x| x.as_bool()) {
-            c.hit_lighting = b;
-        }
-        if let Some(b) = v.get("snake_in").and_then(|x| x.as_bool()) {
-            c.snake_in = b;
-        }
-        if let Some(b) = v.get("snake_out").and_then(|x| x.as_bool()) {
-            c.snake_out = b;
-        }
-        if let Some(x) = v.get("speed").and_then(|x| x.as_f64()) {
-            c.speed = (x as f32).clamp(0.1, 2.0);
-        }
-        if let Some(b) = v.get("dock_open").and_then(|x| x.as_bool()) {
-            c.dock_open = b;
-        }
-        if let Some(b) = v.get("panel_open").and_then(|x| x.as_bool()) {
-            c.panel_open = b;
-        }
-        // (the older "map_slider_body" switch was only the slider body; the new one starts on)
-        if let Some(b) = v.get("map_colors").and_then(|x| x.as_bool()) {
-            c.map_colors = b;
-        }
-        for (key, slot) in [("music_volume", &mut c.music_volume), ("hit_volume", &mut c.hit_volume)] {
-            if let Some(x) = v.get(key).and_then(|x| x.as_f64()) {
-                *slot = (x as f32).clamp(0.0, 1.0);
-            }
-        }
-        if let Some(b) = v.get("map_hit_volumes").and_then(|x| x.as_bool()) {
-            c.map_hit_volumes = b;
-        }
-        if let Some(b) = v.get("map_hitsounds").and_then(|x| x.as_bool()) {
-            c.map_hitsounds = b;
-        }
-        if let Some(x) = v.get("map_sort").and_then(|x| x.as_str()) {
-            c.map_sort = x.to_string();
-        }
-        if let Some(b) = v.get("map_sort_reverse").and_then(|x| x.as_bool()) {
-            c.map_sort_reverse = b;
-        }
-        if let Some(x) = v.get("anim_zoom").and_then(|x| x.as_f64()) {
-            c.anim_zoom = (x as f32).clamp(0.25, 16.0);
-        }
-        // a config from before the welcome card existed belongs to someone who already knows their way around
-        c.welcomed = v.get("welcomed").and_then(|x| x.as_bool()).unwrap_or(true);
-        if let Some(x) = v.get("dock_height").and_then(|x| x.as_f64()) {
-            c.dock_height = (x as f32).clamp(300.0, 900.0);
-        }
-        if let Some(x) = v.get("ui_scale").and_then(|x| x.as_f64()) {
-            // (below 0.5 is the automatic size of older versions)
-            c.ui_scale = if x >= 0.5 { ((x as f32).clamp(0.5, 2.0) * 10.0).round() / 10.0 } else { 1.0 };
-        }
-        if let Some(b) = v.get("cs_override_on").and_then(|x| x.as_bool()) {
-            c.cs_override_on = b;
-        }
-        if let Some(x) = v.get("cs_override").and_then(|x| x.as_f64()) {
-            c.cs_override = (x as f32).clamp(0.0, 10.0);
-        }
-        if let Some(b) = v.get("ar_override_on").and_then(|x| x.as_bool()) {
-            c.ar_override_on = b;
-        }
-        if let Some(x) = v.get("stars_min").and_then(|x| x.as_f64()) {
-            c.stars_min = (x as f32).clamp(0.0, STARS_NO_MAX);
-        }
-        if let Some(x) = v.get("stars_max").and_then(|x| x.as_f64()) {
-            c.stars_max = (x as f32).clamp(c.stars_min, STARS_NO_MAX);
-        }
-        if let Some(b) = v.get("auto_offset").and_then(|x| x.as_bool()) {
-            c.auto_offset = b;
-        }
-        if let Some(x) = v.get("ar_override").and_then(|x| x.as_f64()) {
-            c.ar_override = (x as f32).clamp(0.0, 11.0);
-        }
-        if let Some(b) = v.get("mod_hr").and_then(|x| x.as_bool()) {
-            c.mod_hr = b;
-        }
-        if let Some(b) = v.get("mod_hd").and_then(|x| x.as_bool()) {
-            c.mod_hd = b;
-        }
-        for (k, d) in [("export_recent", &mut c.export_recent), ("osk_recent", &mut c.osk_recent)] {
-            if let Some(a) = v.get(k).and_then(|x| x.as_array()) {
-                *d = a.iter().filter_map(|x| x.as_str().map(String::from)).collect();
-            }
-        }
-        for (k, d) in [("export_clean", &mut c.export_clean), ("export_set_fps", &mut c.export_set_fps), ("export_open", &mut c.export_open), ("osk_import", &mut c.osk_import)] {
-            if let Some(b) = v.get(k).and_then(|x| x.as_bool()) {
-                *d = b;
-            }
-        }
+        let Some(text) = config_file().and_then(|f| std::fs::read_to_string(f).ok()) else { return Config::default() };
+        let Ok(mut c) = serde_json::from_str::<Config>(&text) else { return Config::default() };
+        c.sanitize();
         c
+    }
+
+    /// Keeps what was read in range, points a path into the working copies of an older version (in the temporary folder) to where
+    /// they are now (`game::work_dir`), and names a map or a skin of lazer's database as it is named now (`realm::migrate_path`).
+    fn sanitize(&mut self) {
+        let old = std::env::temp_dir().join("skinstudio").to_string_lossy().to_string();
+        let new = game::work_dir().to_string_lossy().to_string();
+        if old != new {
+            for p in [&mut self.settings, &mut self.skin, &mut self.sound_skin, &mut self.map, &mut self.songs, &mut self.library] {
+                if let Some(rest) = p.strip_prefix(&old) {
+                    *p = format!("{new}{rest}");
+                }
+            }
+        }
+        for p in [&mut self.skin, &mut self.sound_skin, &mut self.map] {
+            if let Some(name) = game::realm::migrate_path(p) {
+                *p = name;
+            }
+        }
+        self.volume = self.volume.clamp(0.0, 1.0);
+        self.music_volume = self.music_volume.clamp(0.0, 1.0);
+        self.hit_volume = self.hit_volume.clamp(0.0, 1.0);
+        self.offset_ms = self.offset_ms.clamp(-1000.0, 1000.0);
+        self.cursor_scale = self.cursor_scale.clamp(0.3, 3.0);
+        self.speed = self.speed.clamp(0.1, 2.0);
+        self.anim_zoom = self.anim_zoom.clamp(0.25, 16.0);
+        self.dock_height = self.dock_height.clamp(300.0, 900.0);
+        // (below 0.5 is the automatic size of older versions)
+        self.ui_scale = if self.ui_scale >= 0.5 { (self.ui_scale.clamp(0.5, 2.0) * 10.0).round() / 10.0 } else { 1.0 };
+        self.cs_override = self.cs_override.clamp(0.0, 10.0);
+        self.ar_override = self.ar_override.clamp(0.0, 11.0);
+        self.stars_min = self.stars_min.clamp(0.0, STARS_NO_MAX);
+        self.stars_max = self.stars_max.clamp(self.stars_min, STARS_NO_MAX);
     }
 
     pub fn save(&self) {
@@ -570,20 +499,43 @@ impl Config {
         if let Some(d) = f.parent() {
             let _ = std::fs::create_dir_all(d);
         }
-        let v = serde_json::json!({ "settings": self.settings, "skin": self.skin, "sound_skin": self.sound_skin, "map": self.map, "songs": self.songs, "volume": self.volume, "muted": self.muted, "music_volume": self.music_volume, "hit_volume": self.hit_volume, "map_hit_volumes": self.map_hit_volumes, "offset_ms": self.offset_ms, "auto_offset": self.auto_offset, "cursor_scale": self.cursor_scale, "show_cursor": self.show_cursor, "hit_lighting": self.hit_lighting, "snake_in": self.snake_in, "snake_out": self.snake_out, "speed": self.speed, "library": self.library, "dock_open": self.dock_open, "dock_height": self.dock_height, "ui_scale": self.ui_scale, "cs_override_on": self.cs_override_on, "cs_override": self.cs_override, "ar_override_on": self.ar_override_on, "ar_override": self.ar_override, "mod_hr": self.mod_hr, "mod_hd": self.mod_hd, "stars_min": self.stars_min, "stars_max": self.stars_max, "panel_open": self.panel_open, "welcomed": self.welcomed, "map_colors": self.map_colors, "map_hitsounds": self.map_hitsounds, "anim_zoom": self.anim_zoom, "map_sort": self.map_sort, "map_sort_reverse": self.map_sort_reverse, "export_recent": self.export_recent, "export_clean": self.export_clean, "export_set_fps": self.export_set_fps, "export_open": self.export_open, "osk_recent": self.osk_recent, "osk_import": self.osk_import, "pair_zoom": self.pair_zoom, "save_1x": self.save_1x });
-        let _ = std::fs::write(f, serde_json::to_string_pretty(&v).unwrap_or_default());
+        let _ = std::fs::write(f, serde_json::to_string_pretty(self).unwrap_or_default());
+    }
+}
+
+#[cfg(test)]
+mod config_tests {
+    use super::*;
+
+    /// A config of an earlier version, which named lazer's maps and skins by folders that stood for them, names them as they are
+    /// named now; other paths are left as they are.
+    #[test]
+    fn old_lazer_paths_in_a_config_are_renamed() {
+        let work = game::work_dir();
+        let mut c: Config = serde_json::from_value(serde_json::json!({
+            "map": work.join("lazer").join("0123456789abcdef").join("Artist - Title [Hard].osu"),
+            "skin": work.join("lazer-skins").join("My Skin-0a1b2c3d"),
+            "sound_skin": "C:/osu/Skins/Other",
+        }))
+        .unwrap();
+        c.sanitize();
+        assert_eq!(c.map, "lazer:0123456789abcdef/Artist - Title [Hard].osu");
+        assert_eq!(c.skin, "lazer-skin:My Skin-0a1b2c3d");
+        assert_eq!(c.sound_skin, "C:/osu/Skins/Other");
     }
 }
 
 #[cfg(test)]
 mod lazer_skin_tests {
+    /// A skin of lazer's database is listed, and plays without being copied out.
     #[test]
     #[ignore]
-    fn lists_and_copies_the_cerkie_skin() {
+    fn lists_and_reads_the_cerkie_skin() {
         let skins = super::detect_skins("");
         let (label, path) = skins.iter().find(|(l, _)| l.starts_with("Cerkie lazer (may 2026) (osu!lazer)")).expect("skin in the list").clone();
         println!("{label} -> {}", path.display());
-        super::ensure_skin(&path).expect("copied");
-        println!("copied: {} files, cursor1@2x: {}", std::fs::read_dir(&path).unwrap().count(), path.join("cursor1@2x.png").is_file());
+        let skin = game::skin::Skin::open(&path).expect("opens");
+        println!("{} cursor: {:?}", skin.name, skin.find("cursor"));
+        assert!(skin.find("cursor").is_some_and(|(p, _)| p.is_file()));
     }
 }

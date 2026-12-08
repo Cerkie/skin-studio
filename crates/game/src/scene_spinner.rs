@@ -2,19 +2,11 @@
 //! after lazer's LegacyOldStyleSpinner, LegacyNewStyleSpinner, LegacySpinner and ArgonSpinner(Disc).
 use crate::beatmap::HitObject;
 use crate::path::P;
-use crate::scene::Frame;
-use crate::scene::Scene;
+use crate::scene::{ease_out_quad, frac, Frame, Scene};
 use crate::spinner::SpinnerInfo;
 
 const K: f32 = 0.625; // legacy SPRITE_SCALE
 const TOP: f32 = 45.0 - 16.0; // SPINNER_TOP_OFFSET
-
-fn ease_out_quad(t: f32) -> f32 {
-    1.0 - (1.0 - t) * (1.0 - t)
-}
-fn frac(t: f32, a: f32, b: f32) -> f32 {
-    ((t - a) / (b - a).max(1e-6)).clamp(0.0, 1.0)
-}
 
 /// Cheap deterministic noise for the old-style metre blink, steady within ~16 ms.
 fn blink(t: f32, p: f32) -> bool {

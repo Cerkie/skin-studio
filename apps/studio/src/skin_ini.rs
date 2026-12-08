@@ -387,7 +387,7 @@ fn opt_color_row(ui: &mut Ui, bufs: &mut HashMap<String, String>, id: &str, labe
 pub fn draw_page(ui: &mut Ui, doc: &mut SkinIniDoc, has_dir: bool) -> bool {
     th::section_header(ui, "skin.ini");
     if !has_dir {
-        th::note(ui, "Open a skin folder or .osk on the Pictures page to edit its skin.ini.");
+        th::note(ui, "Open a skin folder or .osk on the Elements page to edit its skin.ini.");
         return false;
     }
     let mut save_now = false;

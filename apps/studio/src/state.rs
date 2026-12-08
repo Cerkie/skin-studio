@@ -1,10 +1,11 @@
-//! Editor state: the settings as a JSON value (same shape as the Python tool's files), edit operations on it,
-//! history on disk, and the models the UI shows.
+//! Editor state: edit operations on the settings, history on disk, and the models the UI shows.
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use engine::keys::{Key, KeyTime};
 use engine::presets;
+use engine::settings::Settings;
 
 pub const PROPS: [(&str, &str); 7] = [
     ("x", "Position (0-1)"),
@@ -16,148 +17,80 @@ pub const PROPS: [(&str, &str); 7] = [
     ("blur", "Blur (px)"),
 ];
 
-/// Files saved by older versions of the Python tool name sources that no longer exist.
-pub fn migrate(mut s: Value) -> Value {
-    let mut merged = presets::base_settings();
-    if let (Some(m), Some(o)) = (merged.as_object_mut(), s.as_object_mut()) {
-        for (k, v) in o.iter() {
-            m.insert(k.clone(), v.clone());
-        }
-    }
-    s = merged;
-    if let Some(p) = s["preset"].as_str().map(String::from) {
-        let newp = match p.as_str() {
-            "Thin line" | "Thick line" | "Soft glow line" | "Dashed line" | "Dotted line" | "Double line" | "Tapered line" | "Fade-edge line" | "Comet" => Some(engine::settings::SEAMLESS),
-            "Arrow chain" => Some("Chevron (bold)"),
-            "Seamless line (CS-matched)" => Some(engine::settings::SEAMLESS),
-            "Dot chain" => Some("Dot"),
-            _ => None,
-        };
-        if let Some(n) = newp {
-            s["preset"] = json!(n);
-        }
-    }
-    s
-}
-
-pub fn fmt_num(v: &Value) -> String {
-    match v {
-        Value::String(s) => s.clone(),
-        Value::Number(n) => {
-            let f = n.as_f64().unwrap_or(0.0);
-            if (f - f.round()).abs() < 1e-9 {
-                format!("{}", f.round() as i64)
-            } else {
-                let s = format!("{:.4}", f);
-                s.trim_end_matches('0').trim_end_matches('.').to_string()
-            }
-        }
-        Value::Bool(b) => (if *b { "1" } else { "0" }).to_string(),
-        _ => String::new(),
+/// A number as a field shows it: whole numbers without a point, others with up to four decimals.
+pub fn fmt_num(f: f64) -> String {
+    if (f - f.round()).abs() < 1e-9 {
+        format!("{}", f.round() as i64)
+    } else {
+        let s = format!("{:.4}", f);
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
     }
 }
 
-/// Set one top-level setting from the text a field produced, keeping the type of the default.
-pub fn set_field(s: &mut Value, id: &str, text: &str) -> bool {
-    let def = presets::base_settings();
-    let Some(d) = def.get(id) else { return false };
-    let new = match d {
-        Value::Bool(_) => json!(text == "1"),
-        Value::String(_) => json!(text),
-        Value::Number(n) => {
-            let Ok(f) = text.trim().parse::<f64>() else { return false };
-            if n.is_i64() {
-                json!(f.round() as i64)
-            } else {
-                json!(f)
-            }
-        }
-        _ => return false,
-    };
-    s[id] = new;
-    true
+/// A key's time as a field shows it.
+pub fn fmt_time(t: KeyTime) -> String {
+    match t {
+        KeyTime::Ms(ms) => fmt_num(ms as f64),
+        KeyTime::End => "end".into(),
+    }
 }
 
-fn parse_time(t: &str) -> Option<Value> {
+fn parse_time(t: &str) -> Option<KeyTime> {
     let t = t.trim();
     if t.eq_ignore_ascii_case("end") {
-        return Some(json!("end"));
+        return Some(KeyTime::End);
     }
-    t.parse::<f64>().ok().map(|v| json!(v))
+    t.parse::<f32>().ok().map(KeyTime::Ms)
 }
 
-fn time_key(v: &Value) -> f64 {
-    v.as_f64().unwrap_or(f64::MAX)
-}
-
-/// Keys of a motion property, stored back in the list form.
-pub fn prop_keys(s: &mut Value, id: &str) -> Vec<Value> {
-    let keys = presets::keys_of(&s["props"][id]);
-    s["props"][id] = Value::Array(keys.clone());
-    keys
-}
-
-fn sort_keys(keys: &mut [Value]) {
-    keys.sort_by(|a, b| time_key(&a[0]).partial_cmp(&time_key(&b[0])).unwrap_or(std::cmp::Ordering::Equal));
-}
-
-pub fn edit_key(s: &mut Value, id: &str, idx: usize, field: i32, text: &str) {
-    let mut keys = prop_keys(s, id);
-    let Some(k) = keys.get_mut(idx) else { return };
+/// Changes one key of a motion property from what a field produced: its time (0), value (1) or easing (2).
+pub fn edit_key(s: &mut Settings, id: &str, idx: usize, field: i32, text: &str) {
+    let Some(p) = engine::settings::PROPS.iter().position(|p| *p == id) else { return };
+    let Some(k) = s.props[p].get_mut(idx) else { return };
     match field {
         0 => {
             if let Some(t) = parse_time(text) {
-                k[0] = t;
+                k.t = t;
             }
         }
         1 => {
-            if let Ok(v) = text.trim().parse::<f64>() {
-                k[1] = json!(v);
+            if let Ok(v) = text.trim().parse::<f32>() {
+                k.v = v;
             }
         }
-        _ => k[2] = json!(text),
+        _ => k.ease = text.to_string(),
     }
-    s["props"][id] = Value::Array(keys);
 }
 
-fn color_list(s: &Value) -> Vec<Value> {
-    presets::color_keys_of(s)
-}
-
-pub fn edit_color(s: &mut Value, idx: usize, field: i32, text: &str) {
-    let mut keys = color_list(s);
-    let Some(k) = keys.get_mut(idx) else { return };
+/// The same for a colour key; its value is a hex code.
+pub fn edit_color(s: &mut Settings, idx: usize, field: i32, text: &str) {
+    let Some(k) = s.color_keys.get_mut(idx) else { return };
     match field {
         0 => {
             if let Some(t) = parse_time(text) {
-                k[0] = t;
+                k.t = t;
             }
         }
         1 => {
-            let t = text.trim();
-            let t = if t.starts_with('#') { t.to_string() } else { format!("#{t}") };
-            k[1] = json!(t);
+            if let Some(c) = hex_to_rgb(text) {
+                k.v = c.map(|x| x as f32);
+            }
         }
-        _ => k[2] = json!(text),
+        _ => k.ease = text.to_string(),
     }
-    s["color_keys"] = Value::Array(keys);
 }
 
-pub fn add_color(s: &mut Value) {
-    let mut keys = color_list(s);
-    let last_t = keys.iter().filter_map(|k| k[0].as_f64()).fold(0.0, f64::max);
-    let last_c = keys.last().map(|k| k[1].clone()).unwrap_or(json!("#ffffff"));
-    keys.push(json!([last_t + 100.0, last_c, "linear"]));
-    sort_keys(&mut keys);
-    s["color_keys"] = Value::Array(keys);
+pub fn add_color(s: &mut Settings) {
+    let last_t = s.color_keys.iter().filter_map(|k| if let KeyTime::Ms(t) = k.t { Some(t) } else { None }).fold(0.0, f32::max);
+    let last_c = s.color_keys.last().map(|k| k.v).unwrap_or([255.0; 3]);
+    s.color_keys.push(Key { t: KeyTime::Ms(last_t + 100.0), v: last_c, ease: "linear".into() });
+    s.color_keys.sort_by(|a, b| a.t.at(f32::MAX).total_cmp(&b.t.at(f32::MAX)));
 }
 
-pub fn remove_color(s: &mut Value, idx: usize) {
-    let mut keys = color_list(s);
-    if keys.len() > 1 && idx < keys.len() {
-        keys.remove(idx);
+pub fn remove_color(s: &mut Settings, idx: usize) {
+    if s.color_keys.len() > 1 && idx < s.color_keys.len() {
+        s.color_keys.remove(idx);
     }
-    s["color_keys"] = Value::Array(keys);
 }
 
 pub fn hex_to_rgb(h: &str) -> Option<[u8; 3]> {
@@ -169,15 +102,12 @@ pub fn hex_to_rgb(h: &str) -> Option<[u8; 3]> {
 }
 
 /// Switching the source also switches to its natural canvas.
-pub fn set_source(s: &mut Value, name: &str) {
-    s["preset"] = json!(name);
+pub fn set_source(s: &mut Settings, name: &str) {
+    s.preset = name.to_string();
     if name == engine::settings::SEAMLESS {
-        s["width"] = json!(128);
-        s["height"] = json!(32);
+        (s.width, s.height) = (128, 32);
     } else if name != "Custom image..." {
-        let (w, h) = engine::sources::default_canvas(name);
-        s["width"] = json!(w);
-        s["height"] = json!(h);
+        (s.width, s.height) = engine::sources::default_canvas(name);
     }
 }
 
@@ -187,7 +117,7 @@ pub struct HistoryEntry {
     pub id: String,
     pub name: String,
     pub when: String,
-    pub settings: Value,
+    pub settings: Settings,
 }
 
 pub fn history_dir(config_dir: &Path) -> PathBuf {
@@ -204,7 +134,7 @@ pub fn history_list(config_dir: &Path) -> Vec<HistoryEntry> {
         }
         let Ok(text) = std::fs::read_to_string(&p) else { continue };
         let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
-        let settings = v["settings"].clone();
+        let settings = Settings::from_json(&v["settings"]);
         out.push(HistoryEntry {
             id: p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
             name: v["name"].as_str().unwrap_or("settings").to_string(),
@@ -216,7 +146,7 @@ pub fn history_list(config_dir: &Path) -> Vec<HistoryEntry> {
     out
 }
 
-pub fn history_add(config_dir: &Path, settings: &Value, name: Option<String>) {
+pub fn history_add(config_dir: &Path, settings: &Settings, name: Option<String>) {
     let dir = history_dir(config_dir);
     let _ = std::fs::create_dir_all(&dir);
     let now = chrono::Local::now();
@@ -224,7 +154,7 @@ pub fn history_add(config_dir: &Path, settings: &Value, name: Option<String>) {
     let entry = json!({
         "name": name.unwrap_or_else(|| presets::summary(settings)),
         "saved": now.format("%Y-%m-%d %H:%M").to_string(),
-        "settings": settings,
+        "settings": settings.to_json(),
     });
     let _ = std::fs::write(dir.join(format!("{id}.json")), serde_json::to_string_pretty(&entry).unwrap_or_default());
     // keep the newest 200

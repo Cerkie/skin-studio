@@ -13,6 +13,7 @@ mod maps;
 mod motion;
 mod skin_editor;
 mod skin_ini;
+mod skin_mix;
 mod paths;
 mod state;
 mod studio;

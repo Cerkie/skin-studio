@@ -43,7 +43,7 @@ impl KeyTime {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Key<V> {
     pub t: KeyTime,
     pub v: V,

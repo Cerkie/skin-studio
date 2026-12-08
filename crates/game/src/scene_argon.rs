@@ -3,23 +3,7 @@
 use crate::argon::{self, BORDER};
 use crate::beatmap::{HitObject, SliderData};
 use crate::path::P;
-use crate::scene::{Frame, Scene};
-
-fn ease_out_quad(t: f32) -> f32 {
-    1.0 - (1.0 - t) * (1.0 - t)
-}
-fn ease_out_quint(t: f32) -> f32 {
-    1.0 - (1.0 - t).powi(5)
-}
-fn elastic_half(t: f32) -> f32 {
-    if t <= 0.0 || t >= 1.0 {
-        return t.clamp(0.0, 1.0);
-    }
-    2f32.powf(-10.0 * t) * ((0.5 * t - 0.075) * std::f32::consts::TAU / 0.3).sin() + 1.0
-}
-fn frac(t: f32, a: f32, b: f32) -> f32 {
-    ((t - a) / (b - a).max(1e-6)).clamp(0.0, 1.0)
-}
+use crate::scene::{ease_out_quad, ease_out_quint, elastic_half, frac, Frame, Scene};
 
 impl Scene {
     pub(crate) fn accent(&self, o: &HitObject) -> [f32; 3] {

@@ -89,13 +89,12 @@ pub fn start(st: &mut Studio, w: Which) {
     match w {
         Which::Timing => {
             st.tab = Tab::Timing;
-            st.search.clear();
+            st.search.text.clear();
             st.cfg.panel_open = true;
         }
         Which::Motion => {
             st.motion.open = true;
             st.cfg.dock_open = true;
-            st.cfg.save();
         }
     }
 }
@@ -225,9 +224,6 @@ pub fn draw(root: &mut Ui, st: &mut Studio) {
         st.tour = Some((which, step - 1));
         begin(&ctx, which, step - 1);
     }
-    if st.tour.is_some() {
-        ctx.request_repaint();
-    }
 }
 
 #[cfg(test)]
@@ -244,7 +240,7 @@ mod tests {
             let mut st = Studio::new(ctx.clone());
             st.cfg.welcomed = true;
             // (the animation preview in the editor needs frames, which a worker makes in the app)
-            st.frames = engine::gen::build_frames(&engine::settings::Settings::from_json(&st.settings), 1, &Default::default());
+            st.frames = engine::gen::build_frames(&st.settings.clone(), 1, &Default::default());
             start(&mut st, w);
             let _ = crate::audit::frame(&ctx, &mut st, Vec2::new(1600.0, 940.0), &crate::audit::session());
             for s in steps(w) {

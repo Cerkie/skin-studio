@@ -182,7 +182,7 @@ pub fn add_default_digits(sheet: &mut Sheet, d: f32, height_units: f32) {
 pub fn add_approach_ring(sheet: &mut Sheet, key: &str, density: f32) {
     let (pw, ph, px) = raster(128.0, 128.0, density, |x, y| {
         let r = (x * x + y * y).sqrt();
-        [1.0, 1.0, 1.0, if r <= 64.0 && r >= 59.0 { 1.0 } else { 0.0 }]
+        [1.0, 1.0, 1.0, if (59.0..=64.0).contains(&r) { 1.0 } else { 0.0 }]
     });
     sheet.add_image(key, pw as u32, ph as u32, &px, density);
 }
