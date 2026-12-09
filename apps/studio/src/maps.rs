@@ -176,9 +176,59 @@ pub struct Index {
     sets: Vec<Set>,
     lazer: Option<std::sync::Arc<game::realm::Library>>,
     total: usize,
+    /// Every set (by difficulty: every difficulty) in each sort's order, forwards and turned round: sorted once, so a search only
+    /// keeps what matches.
+    orders: [[std::sync::OnceLock<Vec<(u32, u32)>>; 2]; 11],
+    /// Every name the search looks in, one after the other (`Flat`).
+    flat: std::sync::OnceLock<Flat>,
+}
+
+/// The search's names in one buffer, so a term is looked for in one pass: each set's `hay`, then its difficulties', each ended by
+/// a line break (which no term has, so a term is never found across two names).
+struct Flat {
+    buf: Vec<u8>,
+    /// Where each name ends (after its line break).
+    ends: Vec<u32>,
+    /// The number of each set's own name; its difficulties' follow it.
+    first: Vec<u32>,
 }
 
 impl Index {
+    fn flat(&self) -> &Flat {
+        self.flat.get_or_init(|| {
+            let mut f = Flat { buf: Vec::new(), ends: Vec::new(), first: Vec::with_capacity(self.sets.len()) };
+            for s in &self.sets {
+                f.first.push(f.ends.len() as u32);
+                for hay in std::iter::once(&s.hay).chain(s.diffs.iter().map(|d| &d.hay)) {
+                    f.buf.extend_from_slice(hay.as_bytes());
+                    f.buf.push(b'\n');
+                    f.ends.push(f.buf.len() as u32);
+                }
+            }
+            f
+        })
+    }
+
+    /// The order of `sort`: (set, difficulty) pairs, the difficulty 0 for the sorts of whole sets.
+    fn order(&self, sort: Sort, reverse: bool) -> &[(u32, u32)] {
+        self.orders[sort as usize][reverse as usize].get_or_init(|| {
+            if sort == Sort::Difficulty {
+                // easiest first (then as sets are told apart)
+                let mut flat: Vec<(u32, u32)> = self.sets.iter().enumerate().flat_map(|(si, s)| (0..s.diffs.len() as u32).map(move |d| (si as u32, d))).collect();
+                flat.sort_by(|&(sa, da), &(sb, db)| {
+                    let (sa, sb) = (sa as usize, sb as usize);
+                    let c = self.sets[sa].diffs[da as usize].stars.total_cmp(&self.sets[sb].diffs[db as usize].stars);
+                    if reverse { c.reverse() } else { c }.then_with(|| tie_break(self, sa, sb))
+                });
+                flat
+            } else {
+                let mut all: Vec<(u32, u32)> = (0..self.sets.len() as u32).map(|si| (si, 0)).collect();
+                all.sort_by(|a, b| cmp_sets(self, a.0 as usize, b.0 as usize, sort, reverse));
+                all
+            }
+        })
+    }
+
     /// The .osu file to play: as it is for osu!stable; for osu!lazer, its name in lazer's library (`realm::map_path`).
     fn resolve(&self, set: usize, diff: usize) -> Result<PathBuf, String> {
         match &self.sets[set].diffs[diff].src {
@@ -210,9 +260,9 @@ pub struct Picker {
     index: HashMap<Lib, Arc<Index>>,
     loading: HashSet<Lib>,
     error: HashMap<Lib, String>,
-    /// The sets (and of each, the difficulties) that match the search, in order; worked out again only when the search, the order
-    /// or the list changes. Sorted by difficulty, each difficulty is on its own, as in the game.
-    filtered: Option<(Lib, String, Sort, bool, Vec<(usize, Vec<usize>)>)>,
+    /// The rows of the list for the search, in order; worked out again only when the search, the order, the open set or the list
+    /// changes. Sorted by difficulty, each difficulty is on its own, as in the game.
+    filtered: Option<(FilterKey, Filtered)>,
     /// The set whose difficulties are shown when nothing is searched.
     expanded: Option<(Lib, usize)>,
     thumbs: HashMap<String, Option<egui::TextureHandle>>,
@@ -454,7 +504,7 @@ fn build(lib: Lib, songs: &str) -> Result<Index, String> {
         s.diffs.sort_by(|a, b| a.stars.total_cmp(&b.stars).then_with(|| a.version.to_lowercase().cmp(&b.version.to_lowercase())));
     }
     let total = sets.iter().map(|s| s.diffs.len()).sum();
-    Ok(Index { sets, lazer, total })
+    Ok(Index { sets, lazer, total, orders: Default::default(), flat: Default::default() })
 }
 
 /// The library the browser opens on: the one chosen for random maps, lazer when it is automatic and installed.
@@ -473,9 +523,23 @@ fn start_build(st: &mut Studio, lib: Lib) {
     }
     st.maps.loading.insert(lib);
     let (tx, songs) = (st.tx.clone(), st.cfg.songs.clone());
+    let (sort, reverse) = (st.cfg.map_sort, st.cfg.map_sort_reverse);
     std::thread::spawn(move || {
         let r = build(lib, &songs).map(Arc::new);
+        // what the list needs first is made here, and the other orders after it is sent, so the browser never sorts while it draws
+        let warm = r.as_ref().ok().cloned();
+        if let Some(ix) = &warm {
+            ix.flat();
+            ix.order(if sort.available(lib) { sort } else { Sort::Title }, reverse);
+        }
         let _ = tx.send(Msg::MapIndex(lib, r));
+        if let Some(ix) = warm {
+            for sort in Sort::ALL {
+                for reverse in [false, true] {
+                    ix.order(sort, reverse);
+                }
+            }
+        }
     });
 }
 
@@ -593,41 +657,98 @@ pub fn window(root: &mut Ui, st: &mut Studio) {
     }
 }
 
+/// What `filter` was asked: the library, the search (lowercase), the order, turned round or not, and the open set.
+type FilterKey = (Lib, String, Sort, bool, Option<usize>);
+
+/// The list for a search: its rows (each with where it starts) and its height, and how many sets and difficulties match.
+struct Filtered {
+    rows: Arc<Vec<(Row, f32)>>,
+    height: f32,
+    sets: usize,
+    diffs: usize,
+}
+
+/// The sets that match the search `q` (lowercase), in `sort`'s order, as rows: with a search, each set with its difficulties that
+/// match; without one, only the `expanded` set's. Sorted by difficulty, each difficulty is a row of its own.
+fn filter(ix: &Index, q: &str, sort: Sort, reverse: bool, expanded: Option<usize>) -> Filtered {
+    // which names have each term: one pass over all of them for each term
+    let flat = ix.flat();
+    let terms: Vec<Vec<bool>> = q
+        .split_whitespace()
+        .map(|t| {
+            let finder = memchr::memmem::Finder::new(t);
+            let mut hit = vec![false; flat.ends.len()];
+            let (mut pos, mut k) = (0, 0);
+            while let Some(i) = finder.find(&flat.buf[pos..]) {
+                while flat.ends[k] as usize <= pos + i {
+                    k += 1;
+                }
+                hit[k] = true;
+                pos = flat.ends[k] as usize;
+            }
+            hit
+        })
+        .collect();
+    let mut rows = Vec::new();
+    let mut f = Filtered { rows: Arc::default(), height: 0.0, sets: 0, diffs: 0 };
+    let mut rest: Vec<&Vec<bool>> = Vec::with_capacity(terms.len());
+    let mut seen = vec![false; if sort == Sort::Difficulty { ix.sets.len() } else { 0 }];
+    for &(si, d) in ix.order(sort, reverse) {
+        let si = si as usize;
+        let s = &ix.sets[si];
+        // the terms the set itself does not have must each be in the difficulty's name
+        let first = flat.first[si] as usize;
+        rest.clear();
+        rest.extend(terms.iter().filter(|t| !t[first]));
+        let fits = |d: usize| rest.iter().all(|t| t[first + 1 + d]);
+        if sort == Sort::Difficulty {
+            if fits(d as usize) {
+                rows.push((Row::Single(si, d as usize), f.height));
+                f.height += SET_H;
+                f.diffs += 1;
+                if !std::mem::replace(&mut seen[si], true) {
+                    f.sets += 1;
+                }
+            }
+            continue;
+        }
+        let at = rows.len();
+        let open = !terms.is_empty() || expanded == Some(si);
+        let mut n = 0;
+        for d in (0..s.diffs.len()).filter(|&d| fits(d)) {
+            if n == 0 {
+                rows.push((Row::Set(si), f.height));
+                f.height += SET_H;
+            }
+            n += 1;
+            if open {
+                rows.push((Row::Diff(si, d), f.height));
+                f.height += DIFF_H;
+            }
+        }
+        debug_assert!(n == 0 || matches!(rows[at].0, Row::Set(_)));
+        if n > 0 {
+            f.sets += 1;
+            f.diffs += n;
+        }
+    }
+    f.rows = Arc::new(rows);
+    f
+}
+
 /// The sets that match the search, each with its picture, and the difficulties of the open set (or all that match a search).
 fn list(ui: &mut Ui, st: &mut Studio, lib: Lib, ix: Arc<Index>, w: f32, footer_h: f32) {
     let q = st.maps.query.trim().to_lowercase();
     let sort = if st.cfg.map_sort.available(lib) { st.cfg.map_sort } else { Sort::Title };
     let reverse = st.cfg.map_sort_reverse;
-    if st.maps.filtered.as_ref().is_none_or(|(l, fq, fs, fr, _)| *l != lib || *fq != q || *fs != sort || *fr != reverse) {
-        let terms: Vec<&str> = q.split_whitespace().collect();
-        let mut out = Vec::new();
-        for (si, s) in ix.sets.iter().enumerate() {
-            // the terms the set itself does not have must each be in the difficulty's name
-            let rest: Vec<&str> = terms.iter().copied().filter(|t| !s.hay.contains(t)).collect();
-            let diffs: Vec<usize> = (0..s.diffs.len()).filter(|&d| rest.iter().all(|t| s.diffs[d].hay.contains(t))).collect();
-            if !diffs.is_empty() {
-                out.push((si, diffs));
-            }
-        }
-        if sort == Sort::Difficulty {
-            // every difficulty on its own, easiest first (then as sets are told apart)
-            let mut flat: Vec<(usize, usize)> = out.into_iter().flat_map(|(si, ds)| ds.into_iter().map(move |d| (si, d))).collect();
-            flat.sort_by(|&(sa, da), &(sb, db)| {
-                let c = ix.sets[sa].diffs[da].stars.total_cmp(&ix.sets[sb].diffs[db].stars);
-                if reverse { c.reverse() } else { c }.then_with(|| tie_break(&ix, sa, sb))
-            });
-            out = flat.into_iter().map(|(si, d)| (si, vec![d])).collect();
-        } else {
-            out.sort_by(|a, b| cmp_sets(&ix, a.0, b.0, sort, reverse));
-        }
-        st.maps.filtered = Some((lib, q.clone(), sort, reverse, out));
-    }
-    let single = sort == Sort::Difficulty;
     let searching = !q.is_empty();
     let expanded = st.maps.expanded.filter(|(l, _)| *l == lib).map(|(_, s)| s);
-    let filtered = &st.maps.filtered.as_ref().unwrap().4;
-    let n_diffs: usize = filtered.iter().map(|(_, d)| d.len()).sum();
-    let n_sets = if single { filtered.iter().map(|(s, _)| *s).collect::<HashSet<_>>().len() } else { filtered.len() };
+    let key = (lib, q, sort, reverse, expanded);
+    if st.maps.filtered.as_ref().is_none_or(|(k, _)| *k != key) {
+        let f = filter(&ix, &key.1, sort, reverse, expanded);
+        st.maps.filtered = Some((key, f));
+    }
+    let (n_sets, n_diffs) = st.maps.filtered.as_ref().map_or((0, 0), |(_, f)| (f.sets, f.diffs));
     let count = if searching { format!("{n_sets} sets, {n_diffs} difficulties match") } else { format!("{} sets, {} difficulties in {}", ix.sets.len(), ix.total, lib.name()) };
     // the count, and the order on the right (as the game's "Sort" dropdown)
     let (row, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
@@ -680,26 +801,8 @@ fn list(ui: &mut Ui, st: &mut Studio, lib: Lib, ix: Arc<Index>, w: f32, footer_h
         }
     });
     ui.add_space(8.0);
-    let filtered = &st.maps.filtered.as_ref().unwrap().4;
-    // the rows, and where each starts
-    let mut rows: Vec<(Row, f32)> = Vec::with_capacity(filtered.len());
-    let mut y = 0.0;
-    for (si, diffs) in filtered {
-        if single {
-            rows.push((Row::Single(*si, diffs[0]), y));
-            y += SET_H;
-            continue;
-        }
-        rows.push((Row::Set(*si), y));
-        y += SET_H;
-        if searching || expanded == Some(*si) {
-            for &d in diffs {
-                rows.push((Row::Diff(*si, d), y));
-                y += DIFF_H;
-            }
-        }
-    }
-    let total_h = y;
+    let Some((_, Filtered { rows, height: total_h, .. })) = &st.maps.filtered else { return };
+    let (rows, total_h) = (rows.clone(), *total_h);
     let current = st.load.map.clone();
     let is_current = |s: &Src| match s {
         Src::File(p) => current.as_deref() == Some(p.as_path()),
@@ -827,3 +930,4 @@ fn list(ui: &mut Ui, st: &mut Studio, lib: Lib, ix: Arc<Index>, w: f32, footer_h
         pick(st, &ix, si, di);
     }
 }
+

@@ -18,12 +18,14 @@ serde_json = "1"
 wgpu = "30.0.2"
 winit = "0.30.13"
 egui = "0.37"
-egui-winit = "0.37"
+egui-winit = { version = "0.37", features = ["accesskit"] }
 egui-wgpu = "0.37"
 # backgrounds of the maps in the map browser (most are JPEG)
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 # the size and priority of the worker pool the edits and the skin loading run on (already in the workspace through `engine`)
 rayon = "1.12.0"
+# the map browser's search (already in the workspace through `serde_json`)
+memchr = "2"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

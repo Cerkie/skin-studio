@@ -118,7 +118,9 @@ pub fn library(dir: &Path) -> R<std::sync::Arc<Library>> {
     type Cached = (PathBuf, Stamp, Arc<Library>);
     static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
     let stamp = db_stamp(dir).ok_or("client.realm was not found")?;
-    if let Some((d, s, lib)) = CACHE.lock().unwrap().as_ref() {
+    // (kept locked while it is read: another thread that asks meanwhile waits for this read instead of making its own)
+    let mut kept = CACHE.lock().unwrap();
+    if let Some((d, s, lib)) = kept.as_ref() {
         if d == dir && *s == stamp {
             return Ok(lib.clone());
         }
@@ -132,7 +134,7 @@ pub fn library(dir: &Path) -> R<std::sync::Arc<Library>> {
         }
     };
     let lib = Arc::new(lib);
-    *CACHE.lock().unwrap() = Some((dir.to_path_buf(), stamp, lib.clone()));
+    *kept = Some((dir.to_path_buf(), stamp, lib.clone()));
     Ok(lib)
 }
 

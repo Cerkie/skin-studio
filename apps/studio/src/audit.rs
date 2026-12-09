@@ -116,6 +116,8 @@ pub fn frame(ctx: &egui::Context, st: &mut Studio, size: Vec2, sv: &SessionView)
     for _ in 0..3 {
         let mut raw = egui::RawInput::default();
         raw.screen_rect = Some(screen);
+        // a second a frame, so what slides (the motion dock opening or folding) has finished
+        raw.time = Some(ctx.input(|i| i.time) + 1.0);
         let mut out = UiOut::default();
         let full = ctx.run_ui(raw, |ui| ui::draw(ui, st, sv, &mut out));
         last = full.shapes;

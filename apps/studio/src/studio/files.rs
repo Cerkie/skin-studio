@@ -21,7 +21,10 @@ impl Studio {
                 self.reload_history();
                 self.status = format!("Saved {}", p.display());
             }
-            Err(e) => self.status = e,
+            Err(e) => {
+                self.status = format!("Could not save the settings: {e}. Choose another place to save them.");
+                self.pick(PickKind::SaveSettings, How::Save);
+            }
         }
     }
 
@@ -107,7 +110,7 @@ impl Studio {
         let dest = dir.join(self.export.osk_name());
         let (open, import) = (self.cfg.export_open, self.cfg.osk_import);
         let tx = self.tx.clone();
-        self.status = format!("Packing {}...", dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+        self.status = format!("Packing {}…", dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
         let filling = self.skin_ed.filling();
         std::thread::spawn(move || {
             // (a skin still being filled is finished first)
@@ -132,7 +135,7 @@ impl Studio {
         let folder = self.import.folder.clone();
         let fps = self.import.fps.trim().parse::<f32>().ok();
         self.import.running = true;
-        self.import.report = "Analyzing...".into();
+        self.import.report = "Analyzing…".into();
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let sprite = paths::config_dir().unwrap_or_else(std::env::temp_dir).join("imported-sprite.png");

@@ -74,7 +74,9 @@ pub fn on_processor<T>(f: impl FnOnce() -> T) -> T {
 }
 
 fn open() -> Option<Card> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    // (DirectX 12 alone on Windows: starting Vulkan as well holds up the window's thread while it loads)
+    let backends = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::all() };
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends, ..wgpu::InstanceDescriptor::new_without_display_handle() });
     let power = if HIGH_PERFORMANCE.load(Relaxed) { wgpu::PowerPreference::HighPerformance } else { wgpu::PowerPreference::LowPower };
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: power, ..Default::default() })).ok()?;
     // (a software renderer is no faster than the processor's own code, and an OpenGL one may lack compute shaders)

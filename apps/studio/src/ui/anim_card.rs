@@ -87,6 +87,8 @@ pub(crate) fn anim_card(ctx: &egui::Context, ui: &mut Ui, st: &mut Studio, origi
         }
         let img = egui::ColorImage::from_rgba_unmultiplied([mw, mh], &px);
         match &mut st.anim.tex {
+            // written in place: a whole new image makes a new texture on the GPU, for every frame of the animation
+            Some(tex) if tex.size() == [mw, mh] => tex.set_partial([0, 0], img, egui::TextureOptions::NEAREST),
             Some(tex) => tex.set(img, egui::TextureOptions::NEAREST),
             None => st.anim.tex = Some(ctx.load_texture("anim", img, egui::TextureOptions::NEAREST)),
         }

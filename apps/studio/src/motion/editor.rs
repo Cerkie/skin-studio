@@ -6,18 +6,16 @@ pub fn dock(root: &mut Ui, st: &mut Studio) {
     let window_h = root.ctx().content_rect().height();
     // a window too short for the editor shows the folded bar whatever was chosen
     let too_short = window_h < 560.0;
-    if !st.motion.open || too_short {
+    // opening and folding slide the dock's top edge between the folded bar and the full height
+    let secs = if crate::theme::reduce_motion() { 0.0 } else { 0.25 };
+    let t = root.ctx().animate_bool_with_time_and_easing(egui::Id::NULL.with("motion-dock-open"), st.motion.open && !too_short, secs, egui::emath::easing::cubic_out);
+    if t <= 0.0 {
         egui::Panel::bottom("motion_dock_folded").exact_size(40.0).frame(egui::Frame::new().fill(BACKGROUND5).inner_margin(egui::Margin::ZERO)).show(root, |ui| {
             let full = ui.max_rect();
             ui.painter().line_segment([full.left_top(), full.right_top()], Stroke::new(1.0, Color32::from_white_alpha(14)));
             let after = title_and_help(ui, st, full);
-            let sub_font = font(12.5);
-            let sub_w = (full.right() - 56.0 - after).max(0.0);
-            if sub_w > 40.0 {
-                let sub = crate::theme::fit_text(ui.painter(), "open it to fine-tune the animation with keyframes and curves", &sub_font, sub_w);
-                ui.painter().text(Pos2::new(after, full.center().y), Align2::LEFT_CENTER, sub, sub_font, LIGHT3);
-            }
-            if fold_button(ui, Rect::from_center_size(Pos2::new(full.right() - 28.0, full.center().y), Vec2::new(34.0, 28.0)), false) && !too_short {
+            fold_hint(ui, full, after);
+            if fold_button(ui, Rect::from_center_size(Pos2::new(full.right() - 28.0, full.center().y), Vec2::new(34.0, 28.0)), false, 0.0) && !too_short {
                 st.motion.open = true;
                 st.cfg.dock_open = true;
             }
@@ -29,10 +27,14 @@ pub fn dock(root: &mut Ui, st: &mut Studio) {
     let height = st.motion.height.clamp(300.0, max_h);
     egui::Panel::bottom("motion_dock")
         .resizable(false)
-        .exact_size(height)
+        .exact_size(40.0 + (height - 40.0) * t)
         .frame(egui::Frame::new().fill(BACKGROUND5).inner_margin(egui::Margin::ZERO))
         .show(root, |ui| {
-            let full = ui.max_rect();
+            // laid out at the full height while it slides, with what is below the edge cut off
+            let shown = ui.max_rect();
+            let full = Rect::from_min_size(shown.min, Vec2::new(shown.width(), height));
+            let ui = &mut ui.new_child(egui::UiBuilder::new().max_rect(full));
+            ui.set_clip_rect(shown.intersect(ui.clip_rect()));
             ui.painter().line_segment([full.left_top(), full.right_top()], Stroke::new(1.0, Color32::from_white_alpha(14)));
             let handle = Rect::from_min_size(full.left_top(), Vec2::new(full.width(), 7.0));
             let hresp = ui.interact(handle, ui.scope_id().with("motion-handle"), Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeVertical);
@@ -47,18 +49,32 @@ pub fn dock(root: &mut Ui, st: &mut Studio) {
             if hh > 0.01 {
                 ui.painter().line_segment([full.left_top() + Vec2::new(0.0, 1.0), full.right_top() + Vec2::new(0.0, 1.0)], Stroke::new(2.0, Color32::from_rgba_unmultiplied(0x8c, 0x66, 0xff, (hh * 200.0) as u8)));
             }
+            ui.data_mut(|d| d.insert_temp(egui::Id::NULL.with(REVEAL), t));
             editor(ui, st, full);
         });
 }
 
-/// The arrow that folds the dock away (pointing down) or brings it back (pointing up).
-fn fold_button(ui: &mut Ui, r: Rect, open: bool) -> bool {
+/// How far the dock is open (0 folded, 1 open), for the header to bring its tools in and out with it.
+const REVEAL: &str = "motion-dock-reveal";
+
+/// The line the folded bar shows after the title.
+fn fold_hint(ui: &Ui, bar: Rect, after: f32) {
+    let sub_font = font(12.5);
+    let sub_w = (bar.right() - 56.0 - after).max(0.0);
+    if sub_w > 40.0 {
+        let sub = crate::theme::fit_text(ui.painter(), "open it to fine-tune the animation with keyframes and curves", &sub_font, sub_w);
+        ui.painter().text(Pos2::new(after, bar.center().y), Align2::LEFT_CENTER, sub, sub_font, LIGHT3);
+    }
+}
+
+/// The arrow that folds the dock away (pointing down) or brings it back (pointing up); `reveal` turns it over between the two.
+fn fold_button(ui: &mut Ui, r: Rect, open: bool, reveal: f32) -> bool {
     let resp = ui.interact(r, ui.scope_id().with(("mfold", open)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(if open { "Fold the motion editor away" } else { "Open the motion editor" });
     let h = crate::theme::ease(ui, resp.id.with("h"), resp.hovered());
     if h > 0.01 {
         ui.painter().rect_filled(r, CornerRadius::same(5), Color32::from_rgba_unmultiplied(DARK2.r(), DARK2.g(), DARK2.b(), (h * 255.0) as u8));
     }
-    let (c, d) = (r.center(), if open { 1.0 } else { -1.0 });
+    let (c, d) = (r.center(), reveal * 2.0 - 1.0);
     ui.painter().add(Shape::line(vec![c + Vec2::new(-6.0, -3.0 * d), c + Vec2::new(0.0, 3.0 * d), c + Vec2::new(6.0, -3.0 * d)], Stroke::new(2.2, crate::theme::lerp_c(LIGHT1, CONTENT1, h))));
     resp.clicked()
 }
@@ -461,23 +477,37 @@ fn title_and_help(ui: &mut Ui, st: &mut Studio, bar: Rect) -> f32 {
 
 fn header(ui: &mut Ui, st: &mut Studio, head: Rect, total: f32, view: (f32, f32)) {
     let after = title_and_help(ui, st, head);
+    // while the dock opens, the folded bar's line fades out and the tools come in one after another from the left (and go from the
+    // right first when it folds)
+    let reveal = ui.data(|d| d.get_temp::<f32>(egui::Id::NULL.with(REVEAL))).unwrap_or(1.0);
+    let base = ui.opacity();
+    let bring = |ui: &mut Ui, k: f32| {
+        let a = ((reveal - 0.3 - 0.05 * k) / 0.3).clamp(0.0, 1.0);
+        ui.set_opacity(base * a);
+        Vec2::new((a - 1.0) * 12.0, 0.0)
+    };
+    if reveal < 0.3 {
+        ui.set_opacity(base * (1.0 - reveal / 0.3));
+        fold_hint(ui, head, after);
+    }
+    ui.set_opacity(base);
 
-    let p = ui.painter().clone();
     // on the right: the fold arrow, and the current time (type a number to move the playhead there)
-    if fold_button(ui, Rect::from_center_size(Pos2::new(head.right() - 24.0, head.center().y), Vec2::new(34.0, 28.0)), true) {
+    if fold_button(ui, Rect::from_center_size(Pos2::new(head.right() - 24.0, head.center().y), Vec2::new(34.0, 28.0)), true, reveal) {
         st.motion.open = false;
         st.cfg.dock_open = false;
     }
     let time_w = 132.0;
     let time_left = head.right() - 48.0 - time_w;
-    time_field(ui, st, Rect::from_min_size(Pos2::new(time_left, head.top() + 6.0), Vec2::new(time_w, 28.0)), total);
+    let dx = bring(ui, 8.0);
+    time_field(ui, st, Rect::from_min_size(Pos2::new(time_left, head.top() + 6.0), Vec2::new(time_w, 28.0)).translate(dx), total);
 
     // the buttons, left to right: those that fit, and the rest in a "..." menu at the end (so that nothing is lost when the window is narrow)
     let mut x = after;
     let limit = time_left - 8.0;
     // (label, width, how long it stays out of the menu: the larger, the sooner it goes into it)
     let snap_label = if st.motion.snap_ms > 0.0 { format!("Snap: {} ms", nice(st.motion.snap_ms)) } else { "Snap: off".to_string() };
-    let buttons: [(&str, f32, u8); 7] = [("Curves", 72.0, 0), ("Keyframes", 90.0, 0), (snap_label.as_str(), 106.0, 2), ("+ Key", 66.0, 1), ("Fit", 44.0, 1), ("Undo", 56.0, 3), ("Redo", 56.0, 3)];
+    let buttons: [(&str, f32, u8); 7] = [("Curves", 72.0, 0), ("Keyframes", 90.0, 0), (snap_label.as_str(), 116.0, 2), ("+ Key", 66.0, 1), ("Fit", 44.0, 1), ("Undo", 56.0, 3), ("Redo", 56.0, 3)];
     let more_w = 44.0;
     let mut shown = [true; 7];
     let need = |shown: &[bool; 7]| buttons.iter().zip(shown).filter(|(_, s)| **s).map(|(b, _)| b.1 + 6.0).sum::<f32>() + if shown.iter().any(|s| !*s) { more_w + 6.0 } else { 0.0 } + 8.0;
@@ -485,7 +515,11 @@ fn header(ui: &mut Ui, st: &mut Studio, head: Rect, total: f32, view: (f32, f32)
         let Some(k) = (0..7).filter(|k| shown[*k] && buttons[*k].2 > 0).max_by_key(|k| buttons[*k].2) else { break };
         shown[k] = false;
     }
+    // Curves and Keyframes are one switch: the two sit in one dark track, and only the view that is on is filled
+    let dx = bring(ui, 0.0);
+    ui.painter().rect_filled(Rect::from_min_size(Pos2::new(x - 3.0, head.top() + 3.0), Vec2::new(buttons[0].1 + 6.0 + buttons[1].1 + 6.0, 34.0)).translate(dx), CornerRadius::same(8), BACKGROUND6);
     let mut action: Option<usize> = None;
+    let mut nth = 0.0;
     for (k, (label, w, _)) in buttons.iter().enumerate() {
         if k == 2 {
             x += 8.0;
@@ -493,7 +527,10 @@ fn header(ui: &mut Ui, st: &mut Studio, head: Rect, total: f32, view: (f32, f32)
         if !shown[k] {
             continue;
         }
-        let r = Rect::from_min_size(Pos2::new(x, head.top() + 6.0), Vec2::new(*w, 28.0));
+        // the switch comes in as one piece
+        let dx = bring(ui, if k < 2 { 0.0 } else { nth });
+        nth += 1.0;
+        let r = Rect::from_min_size(Pos2::new(x, head.top() + 6.0), Vec2::new(*w, 28.0)).translate(dx);
         x += w + 6.0;
         match k {
             0 => {
@@ -507,7 +544,7 @@ fn header(ui: &mut Ui, st: &mut Studio, head: Rect, total: f32, view: (f32, f32)
                 }
             }
             2 => {
-                let sresp = crate::theme::pill_resp(ui, r, label, label, st.motion.snap_ms > 0.0, true, "Snap resolution for keys and the playhead (hold Alt while dragging to skip it)");
+                let sresp = crate::theme::menu_chip(ui, r, "snap", label, "Snap resolution for keys and the playhead (hold Alt while dragging to skip it)");
                 egui::Popup::menu(&sresp).gap(4.0).show(|ui| {
                     ui.set_min_width(120.0);
                     for (v, name) in [(0.0, "Off"), (5.0, "5 ms"), (10.0, "10 ms"), (25.0, "25 ms"), (50.0, "50 ms"), (100.0, "100 ms")] {
@@ -547,7 +584,8 @@ fn header(ui: &mut Ui, st: &mut Studio, head: Rect, total: f32, view: (f32, f32)
         }
     }
     if shown.iter().any(|s| !*s) {
-        let r = Rect::from_min_size(Pos2::new(x, head.top() + 6.0), Vec2::new(more_w, 28.0));
+        let dx = bring(ui, nth);
+        let r = Rect::from_min_size(Pos2::new(x, head.top() + 6.0), Vec2::new(more_w, 28.0)).translate(dx);
         x += more_w + 6.0;
         let mresp = crate::theme::pill_resp(ui, r, "...", "...", false, true, "The rest of the buttons");
         let can_undo = !st.motion.undo.is_empty();
@@ -599,11 +637,14 @@ fn header(ui: &mut Ui, st: &mut Studio, head: Rect, total: f32, view: (f32, f32)
         _ => {}
     }
     if st.motion.view.is_some() {
+        bring(ui, 8.0);
+        let p = ui.painter();
         let g = p.layout_no_wrap(format!("{:.0} - {:.0} ms", view.0, view.1), font(12.0), LIGHT3);
         if limit - g.size().x > x + 8.0 {
             p.galley(Pos2::new(limit - g.size().x, head.center().y - g.size().y * 0.5), g, LIGHT3);
         }
     }
+    ui.set_opacity(base);
 }
 
 /// "Time [ 423 ] ms": the time of the playhead in the motion, which can be typed over to put the playhead exactly there.

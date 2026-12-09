@@ -84,6 +84,8 @@ pub enum Msg {
     SkinReloadFiles { msg: String, modified: Vec<PathBuf>, resolved_downscale: Option<PathBuf> },
     /// The hit sound of the picked skin, found and decoded in the background: (the skin and the sound skin it is for, where it is, the sound).
     LogoSound((String, String), Option<PathBuf>, Option<preview_window::sfx::Clip>),
+    /// The skins found at the start (in the background: lazer's are read from its database).
+    Skins(Vec<(String, String)>),
     Frames { frames: Vec<Frame>, atlas: Arc<Atlas>, fps: f32 },
     /// A map session, built (GPU parts and all) on a worker: the frame only has to show it.
     Loaded(Result<Box<Session>, String>),
@@ -235,7 +237,10 @@ impl Studio {
     pub fn new(ctx: egui::Context) -> Studio {
         let (tx, rx) = channel();
         let cfg = Config::load();
-        let skins = paths::detect_skins(&cfg.songs).into_iter().map(|(l, p)| (l, p.to_string_lossy().to_string())).collect();
+        let (tx_skins, songs) = (tx.clone(), cfg.songs.clone());
+        std::thread::spawn(move || {
+            let _ = tx_skins.send(Msg::Skins(paths::detect_skins(&songs).into_iter().map(|(l, p)| (l, p.to_string_lossy().to_string())).collect()));
+        });
         let cfg_dock = (cfg.dock_open, cfg.dock_height);
         let cfg_zoom = cfg.anim_zoom;
         let mut s = Studio {
@@ -251,7 +256,7 @@ impl Studio {
             fps: 60.0,
             atlas: None,
             atlas_gen: 0,
-            skins,
+            skins: vec![],
             // SKIN_STUDIO_TAB opens a page directly (for checking the UI without clicking through it)
             tab: match std::env::var("SKIN_STUDIO_TAB").unwrap_or_default().as_str() {
                 "timing" => Tab::Timing,
@@ -310,12 +315,16 @@ impl Studio {
                     s.settings = v;
                     s.path = Some(PathBuf::from(&p));
                 }
-                Err(e) => s.status = e,
+                Err(e) => s.status = format!("Could not open the last settings: {e}. The default animation is open instead; open another file from File > Open."),
             }
         }
         s.reload_history();
         if let Ok(m) = std::env::var("STUDIO_MAP") {
             s.cfg.map = m;
+        }
+        // the page that was open last time, unless one is asked for
+        if std::env::var("SKIN_STUDIO_TAB").is_err() {
+            s.tab = TABS[s.cfg.page.min(TABS.len() - 1)].0;
         }
         if let Some(i) = std::env::var("STUDIO_TAB").ok().and_then(|v| v.parse::<usize>().ok()) {
             s.tab = TABS[i.min(TABS.len() - 1)].0;
@@ -615,6 +624,11 @@ impl Studio {
                 Msg::MapIndex(lib, r) => self.maps.built(lib, r),
                 Msg::MapThumb(key, img) => self.maps.got_thumb(&self.ctx, key, img),
                 Msg::SkinResult(gen, img, dims, display) => self.skin_ed.got_result(gen, img, dims, Some(display)),
+                Msg::Skins(found) => {
+                    // (a skin picked before the list came stays in it)
+                    let picked: Vec<_> = self.skins.drain(..).filter(|(_, p)| !found.iter().any(|(_, q)| q == p)).collect();
+                    self.skins = picked.into_iter().chain(found).collect();
+                }
                 Msg::LogoSound(key, path, clip) => {
                     if let Some(p) = &path {
                         self.logo.sfx.insert(p, clip);

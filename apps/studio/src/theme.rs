@@ -7,7 +7,8 @@ use egui::{emath::easing, Align2, Color32, CornerRadius, FontFamily, FontId, Id,
 /// OverlayColourProvider(hue 255). Values computed from its `getColor(saturation, lightness)` table.
 pub mod pal {
     use egui::Color32;
-    pub const COLOR3: Color32 = Color32::from_rgb(0x59, 0x33, 0xcc);
+    /// The one purple of filled things: buttons, the active pills, and the fill of every slider.
+    pub const COLOR3: Color32 = Color32::from_rgb(0x5e, 0x45, 0xc4);
     pub const HIGHLIGHT1: Color32 = Color32::from_rgb(0x8c, 0x66, 0xff);
     pub const CONTENT1: Color32 = Color32::from_rgb(0xff, 0xff, 0xff);
     pub const CONTENT2: Color32 = Color32::from_rgb(0xe0, 0xdb, 0xf0);
@@ -50,13 +51,60 @@ pub fn darken(c: Color32, amount: f32) -> Color32 {
 /// the returned function, which the panel's contents call first (and the caller calls again after it, for when the panel is closed).
 pub fn slide_time(ctx: &egui::Context, secs: f32) -> impl Fn() + Clone {
     let before = ctx.global_style().animation_time;
-    ctx.global_style_mut(|s| s.animation_time = secs);
+    ctx.global_style_mut(|s| s.animation_time = if reduce_motion() { 0.0 } else { secs });
     let ctx = ctx.clone();
     move || ctx.global_style_mut(|s| s.animation_time = before)
 }
 
+static REDUCE_MOTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The Settings menu's "Reduce motion" (`Config::reduce_motion`): things that travel, hop or spread then stay still; fades and color
+/// changes are kept.
+pub fn reduce_motion() -> bool {
+    REDUCE_MOTION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn set_reduce_motion(on: bool) {
+    REDUCE_MOTION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn ease(ui: &Ui, id: Id, target: bool) -> f32 {
     ui.ctx().animate_bool_with_time_and_easing(id, target, 0.25, easing::cubic_out)
+}
+
+/// A control drawn here, for screen readers and the keyboard: what it is and what it is called (`info`), and while Tab has moved to
+/// it, a ring in the highlight color just outside `rect` (a click does not focus these controls, so the ring is only the keyboard's).
+pub fn control(ui: &Ui, resp: &Response, rect: Rect, radius: u8, info: egui::WidgetInfo) {
+    resp.widget_info(|| info.clone());
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect.expand(1.0), CornerRadius::same(radius.saturating_add(1)), Stroke::new(2.0, HIGHLIGHT1), StrokeKind::Outside);
+    }
+}
+
+/// The left and right arrows for a slider: -1, 0 or +1, and whether Shift was held. While the keyboard has the slider (`id`), the
+/// arrows are its own instead of moving the focus to the next control.
+pub fn arrow_keys(ui: &Ui, id: Id) -> (f32, bool) {
+    if ui.memory(|m| m.has_focus(id)) {
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+    }
+    ui.input_mut(|i| {
+        let shift = i.modifiers.shift;
+        let l = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft);
+        let r = i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight);
+        (r as i32 as f32 - l as i32 as f32, shift)
+    })
+}
+
+/// When `fit_text` cut a text short, the whole of it as a tip over where the cut text was painted (`at`).
+pub fn cut_tip(ui: &Ui, id: &str, at: Rect, cut: bool, full: &str) {
+    if cut {
+        ui.interact(at, ui.scope_id().with(("cut", id)), Sense::hover()).on_hover_text(full);
+    }
+}
+
+/// The screen reader's description of a button called `label`.
+pub fn named(role: egui::Role, enabled: bool, label: impl ToString) -> egui::WidgetInfo {
+    egui::WidgetInfo::labeled(role, enabled, label)
 }
 
 pub fn semibold() -> FontFamily {
@@ -236,6 +284,7 @@ fn search_edit(ui: &mut Ui, rect: Rect, text: &mut String, hint: &str, size: f32
         let col = lerp_c(LIGHT1, CONTENT1, h);
         ui.painter().line_segment([c + Vec2::new(-5.5, -5.5), c + Vec2::new(5.5, 5.5)], Stroke::new(2.0, col));
         ui.painter().line_segment([c + Vec2::new(-5.5, 5.5), c + Vec2::new(5.5, -5.5)], Stroke::new(2.0, col));
+        control(ui, &cresp, cr, 5, named(egui::Role::Button, true, "Clear search"));
         if cresp.clicked() {
             text.clear();
         }
@@ -380,6 +429,7 @@ pub fn text_row_pad(ui: &mut Ui, id: &str, caption_text: &str, buf: &mut String,
         edit_rect,
         egui::TextEdit::singleline(buf).id(rid).frame(egui::Frame::NONE).desired_width(edit_rect.width()).font(FontId::new(16.0, FontFamily::Proportional)).text_color(CONTENT1).margin(egui::Margin::ZERO),
     );
+    ui.ctx().accesskit_node_builder(resp.id, |n| n.set_label(caption_text));
     let hovered = ui.rect_contains_pointer(rect);
     bg_end(ui, bg, rect, rid, hovered, resp.has_focus(), false);
     (resp, rect)
@@ -438,6 +488,7 @@ pub fn dropdown_row_tagged(ui: &mut Ui, id: &str, caption_text: &str, current: &
         for d in [Vec2::new(4.5, 4.5), Vec2::new(4.5, -4.5)] {
             ui.painter().line_segment([c - d, c + d], Stroke::new(1.8, col));
         }
+        control(ui, &cr, r, 6, named(egui::Role::Button, true, tip));
         if cr.clicked() {
             picked = Some(Picked::Clear);
         }
@@ -447,7 +498,8 @@ pub fn dropdown_row_tagged(ui: &mut Ui, id: &str, caption_text: &str, current: &
     let c = Pos2::new(rect.right() - PAD - 8.0, rect.center().y);
     let s = 1.0 - 2.0 * t;
     ui.painter().add(Shape::line(vec![c + Vec2::new(-6.0, -3.0 * s), c + Vec2::new(0.0, 3.0 * s), c + Vec2::new(6.0, -3.0 * s)], Stroke::new(2.0, CONTENT1)));
-    bg_end(ui, bg, rect, rid, resp.hovered(), open, false);
+    resp.widget_info(|| egui::WidgetInfo { current_text_value: Some(current.to_string()), ..named(egui::Role::ComboBox, true, caption_text) });
+    bg_end(ui, bg, rect, rid, resp.hovered(), open || resp.has_focus(), false);
     egui::Popup::menu(&resp).width(rect.width()).gap(2.0).show(|ui| {
         ui.set_min_width(rect.width());
         egui::ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
@@ -468,6 +520,7 @@ pub fn dropdown_row_tagged(ui: &mut Ui, id: &str, caption_text: &str, current: &
                 if long {
                     ir.clone().on_hover_text(it);
                 }
+                control(ui, &ir, r, 4, egui::WidgetInfo::selected(egui::Role::MenuItem, true, sel, it));
                 if ir.clicked() {
                     picked = Some(Picked::Item(i));
                     ui.close();
@@ -552,7 +605,8 @@ pub fn switch_row(ui: &mut Ui, id: &str, label: &str, on: &mut bool) -> bool {
         changed = true;
     }
     draw_switch(ui, rid, Pos2::new(rect.right() - PAD, rect.center().y), *on, resp.hovered());
-    bg_end(ui, bg, rect, rid, resp.hovered(), false, false);
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Switch, true, *on, label));
+    bg_end(ui, bg, rect, rid, resp.hovered(), resp.has_focus(), false);
     changed
 }
 
@@ -562,7 +616,7 @@ pub fn draw_switch(ui: &Ui, id: Id, right: Pos2, on: bool, hovered: bool) {
     let hov = ease(ui, id.with("sw"), hovered);
     let w = 56.0 * (0.75 + 0.25 * t);
     let sw = Rect::from_min_size(Pos2::new(right.x - 56.0 + (56.0 - w) / 2.0, right.y - 8.0), Vec2::new(w, 16.0));
-    let border = lerp_c(lerp_c(LIGHT4, darken(HIGHLIGHT1, 0.1), hov), HIGHLIGHT1, t);
+    let border = lerp_c(lerp_c(LIGHT4, LIGHT3, hov), COLOR3, t);
     ui.painter().rect_filled(sw, CornerRadius::same(8), lerp_c(Color32::TRANSPARENT, border, t));
     ui.painter().rect_stroke(sw.shrink(1.0), CornerRadius::same(8), Stroke::new(2.0, border), StrokeKind::Middle);
 }
@@ -578,8 +632,7 @@ pub fn mini_track(ui: &Ui, id: &str, area: Rect, f: f32, hot: bool) -> f32 {
     ui.painter().rect_filled(bar, rad, lerp_c(BACKGROUND5, Color32::BLACK, 0.15));
     let x = track_x(area, f);
     // (the fill runs to the knob's middle, so the knob covers where it ends, at 0 and at the end too)
-    let fill_col = lerp_c(Color32::from_rgb(0x5e, 0x45, 0xc4), Color32::from_rgb(0x74, 0x5a, 0xe4), h);
-    ui.painter().rect_filled(Rect::from_min_max(bar.min, Pos2::new(x, bar.bottom())), rad, fill_col);
+    ui.painter().rect_filled(Rect::from_min_max(bar.min, Pos2::new(x, bar.bottom())), rad, COLOR3);
     let mcol = lerp_c(Color32::from_rgb(0xe8, 0xe4, 0xf6), Color32::WHITE, h);
     ui.painter().circle_filled(Pos2::new(x, c), KNOB_R, mcol);
     x
@@ -596,7 +649,7 @@ pub fn track_x(bar: Rect, f: f32) -> f32 {
 
 /// Shared eased pill button for docks, toolbars, speed popups and canvas bars.
 pub fn pill_resp(ui: &mut Ui, r: Rect, id: &str, label: &str, on: bool, enabled: bool, tip: &str) -> Response {
-    let mut resp = ui.interact(r, ui.scope_id().with(("pill", id)), Sense::click());
+    let mut resp = ui.interact(r, ui.scope_id().with(("pill", id)), if enabled { Sense::click() } else { Sense::hover() });
     if enabled {
         resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
@@ -611,6 +664,7 @@ pub fn pill_resp(ui: &mut Ui, r: Rect, id: &str, label: &str, on: bool, enabled:
     let fg = if !enabled { BACKGROUND1 } else { lerp_c(lerp_c(LIGHT1, CONTENT1, hov), CONTENT1, act) };
     ui.painter().rect_filled(r, CornerRadius::same(5), bg);
     ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::new(13.5, semibold()), fg);
+    control(ui, &resp, r, 5, named(egui::Role::Button, enabled, label));
     resp
 }
 
@@ -623,6 +677,7 @@ pub fn menu_chip(ui: &mut Ui, r: Rect, id: &str, label: &str, tip: &str) -> Resp
     ui.painter().text(Pos2::new(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, label, FontId::new(13.5, semibold()), fg);
     let c = Pos2::new(r.right() - 12.0, r.center().y + 0.5);
     ui.painter().add(Shape::line(vec![c + Vec2::new(-3.5, -2.0), c + Vec2::new(0.0, 2.0), c + Vec2::new(3.5, -2.0)], Stroke::new(1.6, fg)));
+    control(ui, &resp, r, 5, named(egui::Role::Button, true, label));
     resp
 }
 
@@ -653,6 +708,7 @@ pub fn slider_row_def(ui: &mut Ui, id: &str, caption_text: &str, value_text: &st
     let mut open: Option<(String, u32)> = ui.memory(|m| m.data.get_temp::<(String, u32)>(edit_id));
     if let Some((text, age)) = open.as_mut() {
         let r = put_free(ui, val_rect.shrink2(Vec2::new(4.0, 2.0)), egui::TextEdit::singleline(text).id(edit_id).frame(egui::Frame::NONE).desired_width(val_rect.width() - 8.0).font(FontId::new(16.0, FontFamily::Proportional)).text_color(CONTENT1).margin(egui::Margin::ZERO));
+        ui.ctx().accesskit_node_builder(r.id, |n| n.set_label(caption_text));
         *age += 1;
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
         let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -674,6 +730,7 @@ pub fn slider_row_def(ui: &mut Ui, id: &str, caption_text: &str, value_text: &st
         let shown = fit_text(ui.painter(), value_text, &val_font, val_rect.width() - 4.0);
         ui.painter().text(Pos2::new(rect.left() + PAD, val_rect.center().y), Align2::LEFT_CENTER, shown, val_font, CONTENT1);
         let click = ui.interact(val_rect, rid.with("val"), Sense::click()).on_hover_cursor(egui::CursorIcon::Text).on_hover_text("Click to type a value");
+        control(ui, &click, val_rect, 5, named(egui::Role::Button, true, format!("Type a value for {caption_text}: {value_text}")));
         if click.clicked() {
             let start: String = value_text.split_whitespace().next().unwrap_or("").trim_end_matches(['%', '°', 'x']).trim_start_matches('+').to_string();
             ui.memory_mut(|m| {
@@ -724,15 +781,11 @@ pub fn slider_row_def(ui: &mut Ui, id: &str, caption_text: &str, value_text: &st
             ui.memory_mut(|m| m.data.remove::<f32>(raw_id));
         }
     }
-    // the arrow keys, over the slider
-    if resp.hovered() && !ui.memory(|m| m.focused().is_some()) {
-        let (l, r, fast) = ui.input_mut(|i| {
-            let fast = i.modifiers.shift;
-            (i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowLeft), i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::ArrowRight), fast)
-        });
-        let d = step.max(1e-4) * if fast { 10.0 } else { 1.0 };
-        if l || r {
-            *v = (*v + if r { d } else { -d }).clamp(0.0, 1.0);
+    // the arrow keys, over the slider or while the keyboard has it
+    if resp.has_focus() || (resp.hovered() && !ui.memory(|m| m.focused().is_some())) {
+        let (dir, fast) = arrow_keys(ui, resp.id);
+        if dir != 0.0 {
+            *v = (*v + dir * step.max(1e-4) * if fast { 10.0 } else { 1.0 }).clamp(0.0, 1.0);
             changed = true;
         }
     }
@@ -774,10 +827,8 @@ pub fn slider_row_def(ui: &mut Ui, id: &str, caption_text: &str, value_text: &st
     ui.memory_mut(|m| m.data.insert_temp(spring_id, (off, vel, *v)));
     let kxv = kx + off;
     let empty = ui.ctx().animate_bool_with_time(rid.with("empty"), *v <= 0.0, 0.10);
-    // the fill gets more opaque the further the value is: 75% at 0%, as before (fully opaque) at 100%
-    let purple = lerp_c(Color32::from_rgb(0x5e, 0x45, 0xc4), Color32::from_rgb(0x74, 0x5a, 0xe4), hov);
-    let opacity = 0.75 + 0.25 * v.clamp(0.0, 1.0);
-    let faded = |a: f32| Color32::from_rgba_unmultiplied(purple.r(), purple.g(), purple.b(), (a.clamp(0.0, 1.0) * opacity * 255.0) as u8);
+    // the fill is one solid purple at any value (only the sliver at 0% fades, see above)
+    let faded = |a: f32| Color32::from_rgba_unmultiplied(COLOR3.r(), COLOR3.g(), COLOR3.b(), (a.clamp(0.0, 1.0) * 255.0) as u8);
     // 100%: the fill reaches past the marker to the end of the bar as the value comes up to it (over the last 6%, so it follows the marker and
     // nothing snaps), while the marker keeps its place in its track
     let reach = ((*v - 0.94) / 0.06).clamp(0.0, 1.0);
@@ -787,7 +838,8 @@ pub fn slider_row_def(ui: &mut Ui, id: &str, caption_text: &str, value_text: &st
         p.with_clip_rect(Rect::from_min_max(bar.min, Pos2::new(fill_to, bar.bottom()))).rect_filled(bar, corner, faded(1.0 - empty));
     }
     p.rect_filled(Rect::from_center_size(Pos2::new(kxv, bar.center().y), Vec2::new(8.0, bar.height() - 6.0)), CornerRadius::same(4), lerp_c(Color32::from_rgb(0xea, 0xe5, 0xff), Color32::WHITE, hov));
-    bg_end(ui, bg, rect, rid, resp.hovered() || resp.dragged(), false, false);
+    resp.widget_info(|| egui::WidgetInfo { current_text_value: Some(value_text.to_string()), ..egui::WidgetInfo::slider(true, *v as f64, caption_text) });
+    bg_end(ui, bg, rect, rid, resp.hovered() || resp.dragged(), resp.has_focus(), false);
     (changed, typed)
 }
 
@@ -875,7 +927,7 @@ pub enum Kind {
 /// A full-width settings button (RoundedButton: 5 px corner, lightened by 0.2 on hover).
 pub fn button_wide(ui: &mut Ui, label: &str, kind: Kind, enabled: bool) -> Response {
     let width = ui.available_width() - 22.0;
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, 40.0 + ROW_GAP), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, 40.0 + ROW_GAP), if enabled { Sense::click() } else { Sense::hover() });
     if enabled {
         resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
@@ -912,7 +964,7 @@ pub fn button(ui: &mut Ui, label: &str, kind: Kind, enabled: bool) -> Response {
 
 /// A button with a fixed width (so toggling its label between e.g. "+ Add edit" and "Cancel" never shifts layout).
 pub fn button_fixed(ui: &mut Ui, width: f32, label: &str, kind: Kind, enabled: bool) -> Response {
-    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(width, 32.0), if enabled { Sense::click() } else { Sense::hover() });
     if enabled {
         resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     }
@@ -933,8 +985,6 @@ fn paint_button(ui: &mut Ui, rect: Rect, resp: &Response, label: &str, kind: Kin
         BACKGROUND4
     } else if kind == Kind::Ghost {
         Color32::from_white_alpha((h * 22.0) as u8)
-    } else if kind == Kind::Accent {
-        lerp_c(base, HIGHLIGHT1, h)
     } else {
         lerp_c(base, lighten(base, 0.2), h)
     };
@@ -944,7 +994,7 @@ fn paint_button(ui: &mut Ui, rect: Rect, resp: &Response, label: &str, kind: Kin
     if kind == Kind::Accent && enabled {
         // a soft glow under the primary action
         for i in 1..5 {
-            ui.painter().rect_filled(r.expand(i as f32 * 2.0), CornerRadius::same(255), Color32::from_rgba_unmultiplied(0x8c, 0x66, 0xff, ((0.35 + 0.65 * h) * 22.0 / i as f32) as u8));
+            ui.painter().rect_filled(r.expand(i as f32 * 2.0), CornerRadius::same(255), Color32::from_rgba_unmultiplied(COLOR3.r(), COLOR3.g(), COLOR3.b(), ((0.35 + 0.65 * h) * 22.0 / i as f32) as u8));
         }
     }
     ui.painter().rect_filled(r, CornerRadius::same(radius), col);
@@ -952,6 +1002,7 @@ fn paint_button(ui: &mut Ui, rect: Rect, resp: &Response, label: &str, kind: Kin
         button_triangles(ui, r, lighten(base, 0.5), label);
     }
     ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::new(15.0, semibold()), if enabled { CONTENT1 } else { BACKGROUND1 });
+    control(ui, resp, r, radius, named(egui::Role::Button, enabled, label));
 }
 
 /// A note box (SettingsNote): Dark2 background, Content2 text, 8 px padding.
@@ -1000,6 +1051,7 @@ pub fn sidebar_item(ui: &mut Ui, label: &str, icon: usize, selected: bool) -> Re
     let h = 14.0 + 12.0 * sel;
     let bar = Rect::from_center_size(Pos2::new(rect.left() + 8.0, rect.center().y), Vec2::new(4.0, h));
     ui.painter().rect_filled(bar, CornerRadius::same(2), Color32::from_rgba_unmultiplied(HIGHLIGHT1.r(), HIGHLIGHT1.g(), HIGHLIGHT1.b(), (sel * 255.0) as u8));
+    control(ui, &resp, pill, 8, egui::WidgetInfo::selected(egui::Role::Tab, true, selected, label));
     resp
 }
 

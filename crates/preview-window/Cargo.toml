@@ -9,4 +9,5 @@ game = { path = "../game" }
 engine = { path = "../engine" }
 preview = { path = "../preview" }
 rodio = "0.23.0"
+symphonia = { version = "0.5.5", default-features = false, features = ["ogg", "vorbis"] }
 wgpu = "30.0.2"

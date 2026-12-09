@@ -10,9 +10,8 @@ use game::skin::{self, Rect, Sheet, Skin};
 use preview::game_renderer::GameRenderer;
 
 pub struct Sample {
-    channels: rodio::ChannelCount,
-    rate: rodio::SampleRate,
-    data: Vec<f32>,
+    /// Shared by every play (a clone is a reference to the same samples, not a copy of them).
+    buf: rodio::buffer::SamplesBuffer,
 }
 
 /// Counts the samples the output has pulled from the music, which is its position in the song whatever the speed (the
@@ -118,7 +117,7 @@ fn decode(path: &std::path::Path) -> Option<Sample> {
     let file = std::fs::File::open(path).ok()?;
     let dec = rodio::Decoder::try_from(file).ok()?;
     let (channels, rate) = (dec.channels(), dec.sample_rate());
-    Some(Sample { channels, rate, data: dec.collect() })
+    Some(Sample { buf: rodio::buffer::SamplesBuffer::new(channels, rate, dec.collect::<Vec<f32>>()) })
 }
 
 impl Drop for Audio {
@@ -149,7 +148,7 @@ impl Audio {
             }
             for layer in game::hitsound::sample_names(&e) {
                 if let Some(s) = self.sample(&layer) {
-                    let src = rodio::buffer::SamplesBuffer::new(s.channels, s.rate, s.data.clone());
+                    let src = s.buf.clone();
                     self.sink.mixer().add(src.amplify(0.8 * self.volume * self.mix.hits * self.gain * self.mix.of(e.volume)));
                 }
             }
@@ -177,7 +176,7 @@ impl Audio {
                     let plain = name.trim_end_matches(|c: char| c.is_ascii_digit()).to_string();
                     let Some(s) = self.sample(&[name.clone(), plain]) else { continue };
                     let player = rodio::Player::connect_new(self.sink.mixer());
-                    player.append(rodio::buffer::SamplesBuffer::new(s.channels, s.rate, s.data.clone()).repeat_infinite());
+                    player.append(s.buf.clone().repeat_infinite());
                     players.push(player);
                 }
                 self.active = Some((i, players));
@@ -228,7 +227,7 @@ impl Audio {
         let ms = ms.max(0.0);
         // a song that has played to its end has nothing left in the player to seek in: queue it again
         if self.player.empty() {
-            if let Some(dec) = std::fs::File::open(&self.path).ok().and_then(|f| rodio::Decoder::try_from(f).ok()) {
+            if let Some(dec) = music(&self.path) {
                 self.player.append(CountSrc { inner: dec, n: self.count.clone() });
             }
         }
@@ -266,6 +265,18 @@ pub fn load_samples(map: Option<&Beatmap>, skins: &[&Skin], events: &[game::hits
     out
 }
 
+/// The song, ready to play. An Ogg Vorbis song is read by `ogg::Ogg`, whose seeks land on the sample (rodio's are late in these).
+fn music(path: &std::path::Path) -> Option<Box<dyn rodio::Source + Send>> {
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("ogg")) {
+        if let Some(o) = crate::ogg::Ogg::open(path) {
+            return Some(Box::new(o));
+        }
+    }
+    let file = std::fs::File::open(path).map_err(|e| eprintln!("audio: {}: {e}", path.display())).ok()?;
+    let dec = rodio::Decoder::try_from(file).map_err(|e| eprintln!("audio: cannot decode {}: {e}", path.display())).ok()?;
+    Some(Box::new(dec))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn open_audio(map: &Beatmap, samples: std::collections::HashMap<String, Sample>, events: Vec<game::hitsound::HitEvent>, loops: Vec<game::hitsound::LoopEvent>, start_ms: f32, volume: f32, mix: Mix) -> Option<Audio> {
     let path = map.audio_path();
@@ -276,8 +287,7 @@ fn open_audio(map: &Beatmap, samples: std::collections::HashMap<String, Sample>,
             return None;
         }
     };
-    let file = std::fs::File::open(&path).map_err(|e| eprintln!("audio: {}: {e}", path.display())).ok()?;
-    let dec = rodio::Decoder::try_from(file).map_err(|e| eprintln!("audio: cannot decode {}: {e}", path.display())).ok()?;
+    let dec = music(&path)?;
     let player = rodio::Player::connect_new(sink.mixer());
     // silent while it seeks, so any burst of the song's first samples is not heard; the gain then fades in
     player.set_volume(0.0);
@@ -458,6 +468,17 @@ fn open_skin(path: &std::path::Path) -> Result<Arc<Skin>, String> {
     Ok(skin)
 }
 
+/// A skin sheet made again for another size, ready to be swapped in (`Session::rescale_job`).
+pub struct Rescaled {
+    base: Sheet,
+    sheet: Arc<Sheet>,
+    follow: Option<FollowFrames>,
+    tex: preview::game_renderer::SheetTexture,
+    /// The follow points it was made with.
+    with: Option<Arc<Atlas>>,
+    pub ss: f32,
+}
+
 pub struct Session {
     raw_map: Beatmap,
     /// The .osu file it plays.
@@ -611,10 +632,17 @@ impl Session {
         self.scene.follow = ff;
     }
 
-    /// A job that rasterizes the skin sheet for a new pixels-per-view-unit; run it on a worker, then `apply_base`.
-    pub fn rescale_job(&self, ss: f32) -> impl FnOnce() -> (Sheet, f32) + Send + 'static {
-        let (skin, map) = (self.skin.clone(), self.map.clone());
-        move || (base_sheet(&skin, &map, ss), ss)
+    /// A job that rasterizes the skin sheet for a new pixels-per-view-unit, adds the follow points and uploads it; run it on a
+    /// worker, then `apply_base` (which then only swaps the texture, so a resize does not hold up a frame).
+    pub fn rescale_job(&self, ss: f32) -> impl FnOnce() -> Rescaled + Send + 'static {
+        let (skin, map, with) = (self.skin.clone(), self.map.clone(), self.follow.clone());
+        let (device, queue) = (self.renderer.device().clone(), self.renderer.queue().clone());
+        move || {
+            let base = base_sheet(&skin, &map, ss);
+            let (sheet, follow) = with_follow(&base, &skin, with.as_deref());
+            let tex = preview::game_renderer::sheet_texture(&device, &queue, &sheet.rgba, (sheet.w, sheet.h));
+            Rescaled { base, sheet: Arc::new(sheet), follow, tex, with, ss }
+        }
     }
 
     /// The map's page on osu.ppy.sh, when it was uploaded.
@@ -626,12 +654,25 @@ impl Session {
         }
     }
 
-    pub fn apply_base(&mut self, base: Sheet, ss: f32) {
-        self.base = base;
-        self.built_ss = ss;
-        // the whole sheet: the fast path of `set_follow` only writes the follow-point rows, so after a resize to a smaller sheet it
-        // would put them over the old skin pictures (a spinner then showed follow points turning with it)
-        self.upload_sheet();
+    pub fn apply_base(&mut self, r: Rescaled) {
+        let old_base = std::mem::replace(&mut self.base, r.base);
+        let old_sheet = self.scene.sheet.clone();
+        self.built_ss = r.ss;
+        let same = match (&self.follow, &r.with) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        if same {
+            self.renderer.use_sheet(r.tex);
+            self.scene.sheet = r.sheet;
+            self.scene.follow = r.follow;
+        } else {
+            // the follow points changed while it was made: the whole sheet again (the fast path of `set_follow` only writes the
+            // follow-point rows, so after a resize to a smaller sheet it would put them over the old skin pictures)
+            self.upload_sheet();
+        }
+        // the old sheets are let go on another thread: freeing their tens of MB took about 3 ms
+        std::thread::spawn(move || drop((old_base, old_sheet)));
     }
 
     pub fn resize(&mut self, size: (u32, u32)) {

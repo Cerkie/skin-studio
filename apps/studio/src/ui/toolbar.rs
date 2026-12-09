@@ -20,6 +20,7 @@ pub(super) fn panel_toggle(ui: &mut Ui, st: &mut Studio) {
         let filled = Rect::from_min_size(strip.min, Vec2::new(strip.width() * open, strip.height()));
         ui.painter().rect_filled(filled, CornerRadius { nw: 3, sw: 3, ne: 0, se: 0 }, col.gamma_multiply(open));
     }
+    th::control(ui, &resp, r, 8, th::named(egui::Role::Button, true, if st.cfg.panel_open { "Hide the side panel" } else { "Show the side panel" }));
     let key = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::B));
     if resp.clicked() || key {
         st.cfg.panel_open = !st.cfg.panel_open;
@@ -118,6 +119,7 @@ pub(super) fn mode_switch(ui: &mut Ui, st: &mut Studio) {
             ui.painter().rect_filled(Rect::from_center_size(Pos2::new(r.center().x, r.bottom() - 2.0), Vec2::new(bar_w, 3.0)), CornerRadius::same(2), Color32::from_rgba_unmultiplied(HIGHLIGHT1.r(), HIGHLIGHT1.g(), HIGHLIGHT1.b(), (sel * 255.0) as u8));
         }
         ui.painter().galley(r.center() - galley.size() * 0.5, galley, col);
+        th::control(ui, &resp, r, 8, egui::WidgetInfo::selected(egui::Role::Tab, true, on, label));
         if resp.clicked() {
             st.mode = m;
         }
@@ -152,6 +154,7 @@ pub(super) fn logo(ui: &mut Ui, st: &mut Studio) {
     }
     let (slot, resp) = ui.allocate_exact_size(Vec2::new(56.0, 56.0), Sense::click());
     // nothing says that it can be pressed: the cursor stays the ordinary one and the logo does not react to the pointer
+    th::control(ui, &resp, slot, 12, th::named(egui::Role::Button, true, "Play the skin's hit sound"));
     if resp.clicked() {
         st.logo.pressed = Some(std::time::Instant::now());
         let vol = st.effective_volume();
@@ -170,7 +173,8 @@ pub(super) fn logo(ui: &mut Ui, st: &mut Studio) {
     let since = st.logo.pressed.map(|t| t.elapsed().as_secs_f32());
     let (mut lift, mut sx, mut sy) = (0.0f32, 1.0f32, 1.0f32);
     let hover = 1.0;
-    if let Some(t) = since.filter(|t| *t < 1.4) {
+    let calm = th::reduce_motion();
+    if let Some(t) = since.filter(|t| *t < 1.4 && !calm) {
         // hops that get lower and quicker to die out; at every landing the logo is squashed flat for a moment, in the air it is stretched
         let hop = (t * 9.0).sin().abs();
         let decay = (-t * 3.4).exp();
@@ -181,10 +185,11 @@ pub(super) fn logo(ui: &mut Ui, st: &mut Studio) {
         sy = 1.0 - 0.22 * land + 0.09 * air * decay;
     }
     let c = slot.center() + Vec2::new(0.0, 3.0); // the logo's feet are 3 points below the middle of the slot: it hops from there
-    // a ring that spreads from the logo and fades
+    // a ring that spreads from the logo and fades (with less motion, it only fades)
     if let Some(t) = since.filter(|t| *t < 0.55) {
         let u = t / 0.55;
-        ui.painter().circle_stroke(slot.center(), 14.0 + 20.0 * (1.0 - (1.0 - u) * (1.0 - u)), Stroke::new(2.5 * (1.0 - u) + 0.5, Color32::from_rgba_unmultiplied(255, 95, 158, ((1.0 - u) * 170.0) as u8)));
+        let spread = if calm { 0.5 } else { 1.0 - (1.0 - u) * (1.0 - u) };
+        ui.painter().circle_stroke(slot.center(), 14.0 + 20.0 * spread,Stroke::new(2.5 * (1.0 - u) + 0.5, Color32::from_rgba_unmultiplied(255, 95, 158, ((1.0 - u) * 170.0) as u8)));
     }
     if let Some(tex) = &st.logo.tex {
         let (hw, hh) = (20.0 * hover * sx, 20.0 * hover * sy);

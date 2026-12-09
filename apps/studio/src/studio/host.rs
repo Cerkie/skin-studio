@@ -35,7 +35,10 @@ impl Studio {
             }
             PickKind::SkinEditSaveAs => match self.skin_ed.save_as(&p) {
                 Ok(()) => self.status = format!("Saved {}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
-                Err(e) => self.status = format!("Could not save: {e}"),
+                Err(e) => {
+                    self.status = format!("Could not save the skin: {e}. Choose another place to save it.");
+                    self.pick(PickKind::SkinEditSaveAs, How::Save);
+                }
             },
             PickKind::OpenSettings => match load_settings_file(&p) {
                 Ok(v) => {
@@ -48,7 +51,7 @@ impl Studio {
                     self.regen_pending = true;
                     self.dirty = false;
                 }
-                Err(e) => self.status = e,
+                Err(e) => self.status = format!("Could not open these settings: {e}. Open another file from File > Open."),
             },
             PickKind::SaveSettings => self.save_to(p),
             PickKind::CustomImage => {

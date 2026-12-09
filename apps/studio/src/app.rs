@@ -8,7 +8,8 @@ use preview_window::session::{Fading, Session};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::WindowEvent;
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use egui_winit::accesskit_winit;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::window::{Window, WindowId};
 
 use crate::studio::Studio;
@@ -57,8 +58,10 @@ struct Live {
     studio: Studio,
     session: Option<Session>,
     /// A skin sheet being rasterized for the current window size.
-    rescale: Option<std::sync::mpsc::Receiver<(game::skin::Sheet, f32)>>,
+    rescale: Option<std::sync::mpsc::Receiver<preview_window::session::Rescaled>>,
     last_resize: Instant,
+    /// The view's place last frame: while it changes (a panel sliding), the skin is not rasterized again.
+    last_vp: [f32; 4],
     last: Instant,
     atlas_seen: u64,
     cs_ar_seen: (f32, f32),
@@ -75,11 +78,15 @@ struct Live {
 
 pub struct App {
     live: Option<Live>,
+    /// Where screen readers' requests (through AccessKit) come back to the event loop.
+    proxy: EventLoopProxy<accesskit_winit::Event>,
+    /// The graphics device, being opened from the start of the program while the window is made (`early_gpu`).
+    early: Option<std::thread::JoinHandle<Option<EarlyGpu>>>,
 }
 
 impl App {
-    pub fn new() -> App {
-        App { live: None }
+    pub fn new(proxy: EventLoopProxy<accesskit_winit::Event>, early: std::thread::JoinHandle<Option<EarlyGpu>>) -> App {
+        App { live: None, proxy, early: Some(early) }
     }
 }
 
@@ -87,10 +94,26 @@ impl App {
 static APP_START: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
 
 type Gpu = (wgpu::Surface<'static>, wgpu::Adapter, wgpu::Device, wgpu::Queue);
+type EarlyGpu = (wgpu::Instance, wgpu::Adapter, wgpu::Device, wgpu::Queue);
+
+/// The device asks for all the card has and, when that is refused, for the least that is enough.
+fn open_device(adapter: &wgpu::Adapter) -> Result<(wgpu::Device, wgpu::Queue), wgpu::RequestDeviceError> {
+    let ask = |limits: wgpu::Limits| pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() }));
+    ask(adapter.limits()).or_else(|_| ask(wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits())))
+}
+
+/// The usual device (DirectX 12 alone on Windows: also starting Vulkan only to choose DirectX 12 after all took a third of a second), opened
+/// on another thread at the start, without the window: `resumed` checks that it can draw to the window, and falls back to `open_gpu`.
+fn early_gpu(prefer: wgpu::PowerPreference) -> Option<EarlyGpu> {
+    let backends = if cfg!(windows) { wgpu::Backends::DX12 } else { wgpu::Backends::PRIMARY };
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor { backends, ..wgpu::InstanceDescriptor::new_without_display_handle() });
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: prefer, ..Default::default() })).ok()?;
+    let (device, queue) = open_device(&adapter).ok()?;
+    Some((instance, adapter, device, queue))
+}
 
 /// The graphics to draw with: the card `prefer`red (the more powerful one, unless the Settings menu says otherwise), else the
-/// other, else OpenGL (an older driver), else the system's software renderer (WARP on Windows: slow, but it draws). The device asks
-/// for all the card has and, when that is refused, for the least that is enough.
+/// other, else OpenGL (an older driver), else the system's software renderer (WARP on Windows: slow, but it draws).
 fn open_gpu(window: &Arc<Window>, prefer: wgpu::PowerPreference) -> Result<Gpu, String> {
     let other = if prefer == wgpu::PowerPreference::HighPerformance { wgpu::PowerPreference::LowPower } else { wgpu::PowerPreference::HighPerformance };
     let tries = [(wgpu::Backends::PRIMARY, prefer, false), (wgpu::Backends::PRIMARY, other, false), (wgpu::Backends::GL, prefer, false), (wgpu::Backends::all(), prefer, true)];
@@ -106,13 +129,17 @@ fn open_gpu(window: &Arc<Window>, prefer: wgpu::PowerPreference) -> Result<Gpu, 
                 continue;
             }
         };
-        let ask = |limits: wgpu::Limits| pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor { required_limits: limits, ..Default::default() }));
-        match ask(adapter.limits()).or_else(|_| ask(wgpu::Limits::downlevel_webgl2_defaults().using_resolution(adapter.limits()))) {
+        match open_device(&adapter) {
             Ok((device, queue)) => return Ok((surface, adapter, device, queue)),
             Err(e) => last = e.to_string(),
         }
     }
     Err(last)
+}
+
+/// The card the Settings menu prefers: the more powerful one, unless it says otherwise.
+fn power_preference() -> wgpu::PowerPreference {
+    if crate::paths::Config::load().high_performance_gpu { wgpu::PowerPreference::HighPerformance } else { wgpu::PowerPreference::LowPower }
 }
 
 fn wait_for_refresh() {
@@ -154,12 +181,12 @@ pub fn next_ui_size(current: f32, up: bool) -> f32 {
     }
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<accesskit_winit::Event> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.live.is_some() {
             return;
         }
-        let mut attrs = Window::default_attributes().with_title("skin studio").with_inner_size(LogicalSize::new(1600.0, 940.0)).with_min_inner_size(LogicalSize::new(1280.0, 720.0)).with_visible(false);
+        let mut attrs = Window::default_attributes().with_title("skin studio").with_inner_size(LogicalSize::new(1600.0, 940.0)).with_min_inner_size(LogicalSize::new(960.0, 540.0)).with_visible(false);
         #[cfg(windows)]
         {
             use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
@@ -177,8 +204,12 @@ impl ApplicationHandler for App {
             attrs = attrs.with_window_icon(Some(icon));
         }
         let window = Arc::new(el.create_window(attrs).expect("window"));
-        let prefer = if crate::paths::Config::load().high_performance_gpu { wgpu::PowerPreference::HighPerformance } else { wgpu::PowerPreference::LowPower };
-        let (surface, adapter, device, queue) = match open_gpu(&window, prefer) {
+        let early = self.early.take().and_then(|h| h.join().ok().flatten()).and_then(|(instance, adapter, device, queue)| {
+            let surface = instance.create_surface(window.clone()).ok()?;
+            adapter.is_surface_supported(&surface).then_some((surface, adapter, device, queue))
+        });
+        let gpu = early.map(Ok).unwrap_or_else(|| open_gpu(&window, power_preference()));
+        let (surface, adapter, device, queue) = match gpu {
             Ok(g) => g,
             Err(e) => {
                 let text = format!("skin studio could not start its graphics: {e}\n\nIt needs a graphics card (or the graphics built into the processor) with DirectX 12, Vulkan or OpenGL 3.3, and its newest driver.");
@@ -196,6 +227,11 @@ impl ApplicationHandler for App {
         config.present_mode = wgpu::PresentMode::Fifo;
         config.desired_maximum_frame_latency = 1;
         surface.configure(&device, &config);
+        // (the shaders are compiled on three threads at once)
+        let (d, q, size) = (device.clone(), queue.clone(), (config.width, config.height));
+        std::thread::spawn(move || preview::game_renderer::warm(&d, &q, format, size));
+        let d = device.clone();
+        let blur = std::thread::spawn(move || crate::blur::Blur::new(&d, format));
 
         let ctx = egui::Context::default();
         // the interface size is ours (config, Ctrl + and Ctrl -): egui must not zoom on its own as well
@@ -204,15 +240,20 @@ impl ApplicationHandler for App {
         let info = adapter.get_info();
         studio.gpu_info = format!("Drawing with {} ({:?}).", info.name.trim(), info.backend);
         theme::install(&ctx);
-        let egui_state = egui_winit::State::new(ctx.clone(), ViewportId::ROOT, &*window, Some(window.scale_factor() as f32), window.theme(), Some(device.limits().max_texture_dimension_2d as usize));
+        let mut egui_state = egui_winit::State::new(ctx.clone(), ViewportId::ROOT, &*window, Some(window.scale_factor() as f32), window.theme(), Some(device.limits().max_texture_dimension_2d as usize));
+        // screen readers: AccessKit has to be set up while the window is still hidden
+        egui_state.init_accesskit(el, &window, self.proxy.clone());
         let egui_renderer = egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
-        let blur = crate::blur::Blur::new(&device, format);
-        self.live = Some(Live { window, surface, config, device, queue, format, ctx, egui_state, egui_renderer, blur, studio, session: None, rescale: None, last_resize: Instant::now(), last: Instant::now(), atlas_seen: 0, cs_ar_seen: (0.0, 0.0), wheel: Wheel::default(), fps_count: 0, fps_since: Instant::now(), frame_avg_ms: 16.7, was_in_skin: false, resume_after_skin: false, fading: Vec::new() });
+        let blur = blur.join().expect("blur");
+        self.live = Some(Live { window, surface, config, device, queue, format, ctx, egui_state, egui_renderer, blur, studio, session: None, rescale: None, last_resize: Instant::now(), last_vp: [0.0; 4], last: Instant::now(), atlas_seen: 0, cs_ar_seen: (0.0, 0.0), wheel: Wheel::default(), fps_count: 0, fps_since: Instant::now(), frame_avg_ms: 16.7, was_in_skin: false, resume_after_skin: false, fading: Vec::new() });
         el.set_control_flow(ControlFlow::Poll);
         // shown only now that the slow GPU setup is done: the taskbar asks the window for its icon when it appears, and gives
         // up (showing the generic program icon for good) when the window does not answer in time
         self.live.as_ref().unwrap().window.set_visible(true);
         self.live.as_ref().unwrap().window.request_redraw();
+        // the graphics card for the edits, found in the background so the first edit does not wait for it (only now: opening a second
+        // device alongside the window's made both slower)
+        std::thread::spawn(engine::gpu::warm);
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, ev: WindowEvent) {
@@ -237,6 +278,17 @@ impl ApplicationHandler for App {
             WindowEvent::RedrawRequested => self.frame(el),
             _ => {}
         }
+    }
+
+    /// A screen reader started or stopped reading the window, or asked for an action (press this button, focus that one).
+    fn user_event(&mut self, _el: &ActiveEventLoop, ev: accesskit_winit::Event) {
+        let Some(l) = self.live.as_mut() else { return };
+        match ev.window_event {
+            accesskit_winit::WindowEvent::InitialTreeRequested => l.ctx.enable_accesskit(),
+            accesskit_winit::WindowEvent::ActionRequested(req) => l.egui_state.on_accesskit_action_request(req),
+            accesskit_winit::WindowEvent::AccessibilityDeactivated => l.ctx.disable_accesskit(),
+        }
+        l.window.request_redraw();
     }
 }
 
@@ -279,7 +331,14 @@ impl App {
                 s.cancel_fade();
             }
         }
-        l.fading.retain_mut(|f| f.tick());
+        // a song that has faded out is let go on another thread: closing its audio stream took about 10 ms
+        for mut f in std::mem::take(&mut l.fading) {
+            if f.tick() {
+                l.fading.push(f);
+            } else {
+                std::thread::spawn(move || drop(f));
+            }
+        }
         l.studio.pump_regen();
         let t_regen = t0.elapsed();
         if l.studio.atlas_gen != l.atlas_seen {
@@ -290,9 +349,9 @@ impl App {
         }
         // a rescaled skin sheet that finished rasterizing
         if let Some(rx) = &l.rescale {
-            if let Ok((sheet, ss)) = rx.try_recv() {
+            if let Ok(r) = rx.try_recv() {
                 if let Some(s) = &mut l.session {
-                    s.apply_base(sheet, ss);
+                    s.apply_base(r);
                 }
                 l.rescale = None;
             }
@@ -451,6 +510,10 @@ impl App {
         // what the view needs, from the window and the settings panel (the first frame has no layout yet)
         let from_window = ((size_px.0 - if l.studio.cfg.panel_open { PANEL_W * ppp } else { 0.0 }) / 640.0).min((size_px.1 - (46.0 + 360.0) * ppp) / 480.0);
         let from_layout = (vp_px[2] / 640.0).min(vp_px[3] / 480.0);
+        if vp_px != l.last_vp {
+            l.last_vp = vp_px;
+            l.last_resize = Instant::now();
+        }
         let mut want_ss = (if from_layout.is_finite() && from_layout > 0.2 && from_layout < 8.0 { from_layout } else { from_window }).clamp(0.4, 4.0);
         // the skin editor has no gameplay view, so there is no size to follow: without this the whole window counted as the view and the
         // skin sheet of the gameplay was rasterized again and again in the background
@@ -652,22 +715,24 @@ pub fn run() {
     share_the_cpu();
     // (before anything looks for a copy there)
     game::move_old_work_dir();
+    let early = std::thread::spawn(|| early_gpu(power_preference()));
+    // lazer's library, read while the window is made: the first map and the list of skins come from it
+    std::thread::spawn(|| game::realm::lazer_dir().map(|d| game::realm::library(&d)));
     // the copies of lazer's maps and skins that earlier versions made (they are read where lazer keeps them now), once
     let started = std::time::SystemTime::now();
     std::thread::spawn(move || game::realm::drop_old_copies(started));
-    // the graphics card for the edits, found in the background so the first edit does not wait for it
     let cfg = crate::paths::Config::load();
     engine::gpu::set_high_performance(cfg.high_performance_gpu);
     engine::gpu::set_allowed(cfg.gpu_edits);
-    std::thread::spawn(engine::gpu::warm);
-    let mut builder = EventLoop::builder();
+    crate::theme::set_reduce_motion(cfg.reduce_motion);
+    let mut builder = EventLoop::<accesskit_winit::Event>::with_user_event();
     #[cfg(windows)]
     {
         use winit::platform::windows::EventLoopBuilderExtWindows;
         builder.with_any_thread(true);
     }
     let event_loop = builder.build().expect("event loop");
-    let mut app = App::new();
+    let mut app = App::new(event_loop.create_proxy(), early);
     event_loop.run_app(&mut app).expect("run");
 }
 

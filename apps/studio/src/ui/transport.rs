@@ -21,6 +21,7 @@ pub(super) fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView,
         let c = btn.center();
         ui.painter().add(egui::Shape::convex_polygon(vec![c + Vec2::new(-5.0, -8.0), c + Vec2::new(-5.0, 8.0), c + Vec2::new(8.0, 0.0)], play_fg, Stroke::NONE));
     }
+    th::control(ui, &bresp, btn, 5, th::named(egui::Role::Button, loaded, if sv.playing { "Pause" } else { "Play" }));
     if loaded && bresp.clicked() {
         out.toggle_play = true;
     }
@@ -41,6 +42,7 @@ pub(super) fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView,
             ui.painter().circle_filled(c + Vec2::new(dx, dy), 1.6, die_fg);
         }
     }
+    th::control(ui, &nresp, nm, 5, th::named(egui::Role::Button, loaded, "Play a different random map"));
     if loaded && nresp.clicked() {
         st.new_map();
     }
@@ -54,6 +56,7 @@ pub(super) fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView,
     ui.painter().rect_filled(sp, CornerRadius::same(5), if !loaded { BACKGROUND4 } else { th::lerp_c(DARK2, DARK3, sphov) });
     let sp_fg = if !loaded { BACKGROUND1 } else if (st.cfg.speed - 1.0).abs() < 0.001 { CONTENT2 } else { HIGHLIGHT1 };
     ui.painter().text(sp.center(), Align2::CENTER_CENTER, format!("{}x", fmt_speed(st.cfg.speed)), FontId::new(14.0, FontFamily::Proportional), sp_fg);
+    th::control(ui, &spresp, sp, 5, th::named(egui::Role::Button, loaded, format!("Playback speed: {}x", fmt_speed(st.cfg.speed))));
     if !loaded {
         return;
     }
@@ -113,6 +116,7 @@ pub(super) fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView,
             }
         }
     }
+    th::control(ui, &mresp, mute, 6, th::named(egui::Role::Button, true, if st.cfg.muted { "Unmute" } else { "Mute" }));
     if mresp.clicked() {
         st.cfg.muted = !st.cfg.muted;
         if !st.cfg.muted && st.cfg.volume <= 0.0 {
@@ -128,8 +132,19 @@ pub(super) fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView,
         st.cfg.muted = v <= 0.0;
         out.volume = Some(st.effective_volume());
     }
+    // from the keyboard: 5% a press, 1% with Shift
+    if vresp.has_focus() {
+        let (dir, fine) = th::arrow_keys(ui, vresp.id);
+        if dir != 0.0 {
+            let from = if st.cfg.muted { 0.0 } else { st.cfg.volume };
+            st.cfg.volume = (from + dir * if fine { 0.01 } else { 0.05 }).clamp(0.0, 1.0);
+            st.cfg.muted = st.cfg.volume <= 0.0;
+            out.volume = Some(st.effective_volume());
+        }
+    }
     let shown = if st.cfg.muted { 0.0 } else { st.cfg.volume };
     let vx = th::mini_track(ui, "vol", vol, shown, vresp.hovered() || vheld);
+    th::control(ui, &vresp, vol, 6, egui::WidgetInfo { current_text_value: Some(format!("{:.0}%", shown * 100.0)), ..egui::WidgetInfo::slider(true, shown as f64, "Volume") });
     if vheld {
         bubble(ui, Pos2::new(vx, vol.top() - 6.0), &format!("{:.0}%", shown * 100.0));
     }
@@ -142,6 +157,15 @@ pub(super) fn transport(ui: &mut Ui, r: Rect, st: &mut Studio, sv: &SessionView,
     let held = resp.is_pointer_button_down_on();
     let f = if sv.end > sv.start { ((sv.clock - sv.start) / (sv.end - sv.start)).clamp(0.0, 1.0) } else { 0.0 };
     th::mini_track(ui, "seek", bar, f, resp.hovered() || held);
+    th::control(ui, &resp, bar, 6, egui::WidgetInfo { current_text_value: Some(format!("{} of {}", fmt_time(sv.clock - sv.start), fmt_time(sv.end - sv.start))), ..egui::WidgetInfo::slider(true, f as f64, "Position") });
+    // from the keyboard: 5 seconds a press, 1 with Shift
+    if resp.has_focus() && sv.end > sv.start {
+        let (dir, fine) = th::arrow_keys(ui, resp.id);
+        if dir != 0.0 {
+            let secs = if fine { 1000.0 } else { 5000.0 };
+            out.seek = Some((f + dir * secs / (sv.end - sv.start)).clamp(0.0, 1.0));
+        }
+    }
     if resp.hovered() || held {
         if let Some(p) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.hover_pos())) {
             let hf = bar_frac(bar, p.x);

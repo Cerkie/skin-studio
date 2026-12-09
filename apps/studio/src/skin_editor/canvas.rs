@@ -422,7 +422,7 @@ fn creator_canvas(ui: &mut Ui, ed: &mut SkinEditor) {
 
     // Optional osu! guides: center crosshair + exact 236 px (@2x = 118 px radius) official osu! hitcircle boundary ring
     if ed.creator.guides {
-        let gc = if ed.bg == Bg::Light { Color32::from_rgba_unmultiplied(0x59, 0x33, 0xcc, 90) } else { Color32::from_rgba_unmultiplied(0x8c, 0x66, 0xff, 90) };
+        let gc = if ed.bg == Bg::Light { Color32::from_rgba_unmultiplied(COLOR3.r(), COLOR3.g(), COLOR3.b(), 90) } else { Color32::from_rgba_unmultiplied(0x8c, 0x66, 0xff, 90) };
         let c = rect.center();
         painter.line_segment([Pos2::new(rect.left(), c.y), Pos2::new(rect.right(), c.y)], Stroke::new(1.0, gc));
         painter.line_segment([Pos2::new(c.x, rect.top()), Pos2::new(c.x, rect.bottom())], Stroke::new(1.0, gc));

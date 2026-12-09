@@ -110,7 +110,7 @@ const SEARCHABLE: &[(Place, &str)] = {
         (T(Tab::Timing), "Fade in"), (T(Tab::Timing), "Fade out"), (T(Tab::Timing), "Copies in a row"), (T(Tab::Timing), "Play forward and back"), (T(Tab::Timing), "Play once"),
         (T(Tab::Look), "Color keys tint"), (T(Tab::Look), "Add a color"), (T(Tab::Look), "Outline"), (T(Tab::Look), "Outline color"), (T(Tab::Look), "Drop shadow"), (T(Tab::Look), "Shadow blur"), (T(Tab::Look), "Debanding"), (T(Tab::Look), "Smooth a banded source image"),
         (T(Tab::Gameplay), "Skin"), (T(Tab::Gameplay), "Hit sounds"), (T(Tab::Gameplay), "Snaking sliders in out"), (T(Tab::Gameplay), "Hit lighting"), (T(Tab::Gameplay), "Cursor size"), (T(Tab::Gameplay), "Sound"), (T(Tab::Gameplay), "Volume"), (T(Tab::Gameplay), "Music volume"), (T(Tab::Gameplay), "Hit sound volume"), (T(Tab::Gameplay), "Music offset"), (T(Tab::Gameplay), "Automatic offset per map"),
-        (Settings, "Interface size scale"), (Settings, "Prefer dedicated GPU graphics"), (Settings, "GPU-accelerated edits graphics"),
+        (Settings, "Interface size scale"), (Settings, "Reduce motion animation"),(Settings, "Prefer dedicated GPU graphics"), (Settings, "GPU-accelerated edits graphics"),
     ]
 };
 
@@ -131,6 +131,7 @@ pub(crate) fn search_hit(ui: &mut Ui, label: &str, place: &str) -> bool {
     let shown = th::fit_text(ui.painter(), label, &lf, (r.width() - 20.0).max(20.0));
     ui.painter().text(r.left_center() + Vec2::new(10.0, -8.0), Align2::LEFT_CENTER, shown, lf, CONTENT1);
     ui.painter().text(r.left_center() + Vec2::new(10.0, 10.0), Align2::LEFT_CENTER, place, FontId::new(12.0, th::light()), LIGHT3);
+    th::control(ui, &resp, r, 5, th::named(egui::Role::Button, true, format!("{label}, in {place}")));
     resp.clicked()
 }
 
@@ -156,7 +157,7 @@ pub(super) fn search_results(ui: &mut Ui, st: &mut Studio) {
         }
     }
     if hits == 0 {
-        th::note(ui, "Nothing matches that.");
+        th::note(ui, &format!("No settings match “{}”. Press Escape to clear the search.", st.search.text.trim()));
     }
 }
 
@@ -174,7 +175,7 @@ pub(super) fn tab_animation(ui: &mut Ui, st: &mut Studio) {
     if cur == "Custom image..." {
         let img = st.settings.image.clone();
         th::status_line(ui, if img.is_empty() { "No image chosen yet." } else { &img });
-        if th::button_wide(ui, "Choose image...", Kind::Purple, true).clicked() {
+        if th::button_wide(ui, "Choose image…", Kind::Purple, true).clicked() {
             st.pick(PickKind::CustomImage, How::File);
         }
     }
@@ -355,6 +356,7 @@ fn color_row(ui: &mut Ui, st: &mut Studio, i: usize, k: &engine::keys::Key<[f32;
     let efont = FontId::new(13.5, FontFamily::Proportional);
     let shown_ease = th::fit_text(ui.painter(), &ease, &efont, (er.width() - 8.0).max(12.0));
     ui.painter().text(er.left_center() + Vec2::new(4.0, 0.0), Align2::LEFT_CENTER, shown_ease, efont, th::lerp_c(CONTENT2, CONTENT1, eh));
+    th::control(ui, &resp, er, 4, th::named(egui::Role::Button, true, format!("Easing: {ease}")));
     let mut picked = None;
     egui::Popup::menu(&resp).gap(2.0).show(|ui| {
         picked = crate::motion::ease_picker(ui, &ease);
@@ -371,6 +373,7 @@ fn color_row(ui: &mut Ui, st: &mut Studio, i: usize, k: &engine::keys::Key<[f32;
     let col = th::lerp_c(LIGHT3, CONTENT1, xh);
     ui.painter().line_segment([c + Vec2::new(-5.0, -5.0), c + Vec2::new(5.0, 5.0)], Stroke::new(2.0, col));
     ui.painter().line_segment([c + Vec2::new(-5.0, 5.0), c + Vec2::new(5.0, -5.0)], Stroke::new(2.0, col));
+    th::control(ui, &xresp, xr, 6, th::named(egui::Role::Button, true, "Remove this color key"));
     if xresp.clicked() {
         st.motion.remember(&st.settings);
         state::remove_color(&mut st.settings, i);
@@ -407,7 +410,7 @@ pub(super) fn tab_gameplay(ui: &mut Ui, st: &mut Studio, sv: &SessionView, out: 
     th::subsection_header(ui, "Skin");
     // where each skin is from, as the skin editor's list shows it; the last two items browse for one that is not listed
     let plain = |l: &str| l.strip_suffix(" (osu!lazer)").unwrap_or(l).to_string();
-    let browse = ["Browse for a skin (.osk)...".to_string(), "Browse for a skin folder...".to_string()];
+    let browse = ["Browse for a skin (.osk)…".to_string(), "Browse for a skin folder…".to_string()];
     let listed: Vec<String> = st.skins.iter().map(|(l, _)| plain(l)).collect();
     let listed_tags: Vec<&str> = st.skins.iter().map(|(_, p)| crate::paths::skin_source(p)).collect();
     let names: Vec<String> = std::iter::once("Argon Pro".to_string()).chain(listed.iter().cloned()).chain(browse.iter().cloned()).collect();
@@ -536,6 +539,11 @@ pub(super) fn settings_menu(ui: &mut Ui, st: &mut Studio) {
                 st.cfg.ui_scale = x;
             }
         }
+        let mut calm = st.cfg.reduce_motion;
+        if th::tipped(ui, "Panels appear without sliding and the logo does not hop. Fades stay.", |ui| th::switch_row(ui, "reduce_motion", "Reduce motion", &mut calm)) {
+            st.cfg.reduce_motion = calm;
+            th::set_reduce_motion(calm);
+        }
         th::subsection_header(ui, "GPU");
         // (the graphics are set up once, when the app starts)
         let mut fast = st.cfg.high_performance_gpu;
@@ -580,6 +588,7 @@ pub(super) fn fold(ui: &mut Ui, id: &str, label: &str) -> bool {
     let pts = (0..3).map(|i| c + closed[i] + (opened[i] - closed[i]) * t).collect();
     ui.painter().add(egui::Shape::line(pts, Stroke::new(1.8, CONTENT2)));
     ui.painter().text(Pos2::new(r.left() + 32.0, r.center().y), Align2::LEFT_CENTER, label, FontId::new(15.0, FontFamily::Proportional), th::lerp_c(CONTENT2, CONTENT1, h));
+    th::control(ui, &resp, r, 5, egui::WidgetInfo::selected(egui::Role::Button, true, open, label));
     if resp.clicked() {
         open = !open;
         ui.data_mut(|d| d.insert_temp(key, open));
@@ -594,7 +603,12 @@ pub(super) fn file_menu(ui: &mut Ui, st: &mut Studio) {
         let d = Pos2::new(resp.rect.right() - 7.0, resp.rect.top() + 8.0);
         ui.painter().circle_filled(d, 3.5, Color32::from_rgb(0xff, 0xad, 0x4d));
     }
-    let resp = if st.dirty { resp.on_hover_text("Unsaved changes") } else { resp };
+    // the file that is open (the toolbar leaves its path out when it has no room for it)
+    let mut tip: Vec<String> = st.path.iter().map(|p| p.display().to_string()).collect();
+    if st.dirty {
+        tip.push("Unsaved changes".into());
+    }
+    let resp = if tip.is_empty() { resp } else { resp.on_hover_text(tip.join("\n")) };
     egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).gap(6.0).show(|ui| {
         ui.set_width(400.0);
         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -602,7 +616,7 @@ pub(super) fn file_menu(ui: &mut Ui, st: &mut Studio) {
             st.new_settings();
             ui.close();
         }
-        if menu_row(ui, "Open...", "", "Open a saved settings file", true) {
+        if menu_row(ui, "Open…", "", "Open a saved settings file", true) {
             st.pick(PickKind::OpenSettings, How::File);
             ui.close();
         }
@@ -615,7 +629,9 @@ pub(super) fn file_menu(ui: &mut Ui, st: &mut Studio) {
         let line = ui.cursor().top();
         ui.painter().line_segment([Pos2::new(ui.max_rect().left() + 6.0, line), Pos2::new(ui.max_rect().right() - 6.0, line)], Stroke::new(1.0, Color32::from_white_alpha(18)));
         ui.add_space(6.0);
-        egui::ScrollArea::vertical().max_height(480.0).show(ui, |ui| {
+        // as tall as the window leaves room for (the menu's own height is last frame's, so without a minimum an opened section got 64 points)
+        let room = (ui.ctx().content_rect().bottom() - ui.cursor().top() - 24.0).clamp(160.0, 640.0);
+        egui::ScrollArea::vertical().max_height(room).min_scrolled_height(room).show(ui, |ui| {
             if fold(ui, "export-history", &format!("History ({} saved)", st.history.len())) {
                 tab_history(ui, st);
             }
@@ -639,6 +655,7 @@ pub(crate) fn menu_row(ui: &mut Ui, label: &str, keys: &str, tip: &str, enabled:
     if !keys.is_empty() {
         ui.painter().text(r.right_center() - Vec2::new(10.0, 0.0), Align2::RIGHT_CENTER, keys, FontId::new(13.0, th::light()), LIGHT3);
     }
+    th::control(ui, &resp, r, 4, th::named(egui::Role::MenuItem, enabled, label));
     resp.clicked() && enabled
 }
 
@@ -684,6 +701,7 @@ fn tab_history(ui: &mut Ui, st: &mut Studio) {
             let hov = th::ease(ui, resp.id.with("h"), resp.hovered());
             ui.painter().rect_filled(r, CornerRadius::same(5), th::lerp_c(base, th::lighten(base, 0.2), hov));
             ui.painter().text(r.center(), Align2::CENTER_CENTER, label, FontId::new(13.0, th::semibold()), CONTENT1);
+            th::control(ui, &resp, r, 5, th::named(egui::Role::Button, true, label));
             if resp.clicked() {
                 if which == 0 {
                     st.hist_confirm = None;
@@ -701,7 +719,7 @@ fn tab_history(ui: &mut Ui, st: &mut Studio) {
 
 fn tab_import(ui: &mut Ui, st: &mut Studio) {
     th::status_line(ui, if st.import.folder.is_empty() { "No folder chosen yet." } else { &st.import.folder });
-    if th::button_wide(ui, "Choose the folder...", Kind::Purple, true).on_hover_text("A folder of followpoint-N.png files from any skin: the settings that most likely made them are worked out.").clicked() {
+    if th::button_wide(ui, "Choose the folder…", Kind::Purple, true).on_hover_text("A folder of followpoint-N.png files from any skin: the settings that most likely made them are worked out.").clicked() {
         st.pick(PickKind::ImportDir, How::Folder);
     }
     let mut fps = std::mem::take(&mut st.import.fps);

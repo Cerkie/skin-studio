@@ -354,6 +354,10 @@ pub struct Config {
     pub high_performance_gpu: bool,
     /// Run the heavy edits (blur, deband, denoise, anti-alias) on the graphics card when there is one (on by default).
     pub gpu_edits: bool,
+    /// Less motion in the interface: panels appear without sliding and the logo does not hop (off by default, whatever the system says).
+    pub reduce_motion: bool,
+    /// The page of the Followpoints panel that was open last (an index into `TABS`), opened again at the next start.
+    pub page: usize,
     /// The panel on the left (the settings of the Followpoints tab and the pages of the skin editor): shown or folded away.
     pub panel_open: bool,
     /// The welcome card has been read and closed (it shows on the first start). A configuration from before the card existed belongs
@@ -421,6 +425,8 @@ impl Default for Config {
             auto_offset: true,
             high_performance_gpu: true,
             gpu_edits: true,
+            reduce_motion: false,
+            page: 0,
             panel_open: true,
             welcomed: false,
             map_colors: true,
